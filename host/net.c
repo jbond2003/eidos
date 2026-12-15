@@ -126,7 +126,9 @@ u32 w2c_eidos_sock_connect(struct w2c_eidos *e, u32 s, u32 addr, u32 port)
     }
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
-    a.sin_addr.s_addr = addr;           /* network order already */
+    /* network order already: its bytes as the module's memory held them,
+     * which it read as a little-endian number */
+    a.sin_addr.s_addr = host_le32(addr);
     a.sin_port = htons((u16)port);
     if (connect(g_sock[s], (const struct sockaddr *)&a, sizeof a) == 0) {
         return 0;

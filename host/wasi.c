@@ -85,9 +85,9 @@ static int span_ok(u32 addr, u64 len)
 
 static u8 *P(u32 addr) { return mem()->data + addr; }
 
-static void st32(u32 a, u32 v) { memcpy(P(a), &v, 4); }
-static void st64(u32 a, u64 v) { memcpy(P(a), &v, 8); }
-static u32 ld32(u32 a) { u32 v; memcpy(&v, P(a), 4); return v; }
+static void st32(u32 a, u32 v) { v = host_le32(v); memcpy(P(a), &v, 4); }
+static void st64(u32 a, u64 v) { v = host_le64(v); memcpy(P(a), &v, 8); }
+static u32 ld32(u32 a) { u32 v; memcpy(&v, P(a), 4); return host_le32(v); }
 
 static int errno_wasi(int e)
 {
@@ -568,6 +568,8 @@ u32 w2c_wasi__snapshot__preview1_poll_oneoff(struct w2c_wasi__snapshot__preview1
 
             memcpy(&t, P(s + 24), 8);
             memcpy(&flags, P(s + 40), 2);
+            t = host_le64(t);
+            flags = host_le16(flags);
             if (flags & 1u) {       /* absolute */
                 u64 now = now_ns(1);
 
@@ -1004,8 +1006,8 @@ u32 w2c_wasi__snapshot__preview1_fd_readdir(struct w2c_wasi__snapshot__preview1 
             }
             memset(head, 0, sizeof head);
             {
-                u64 next = idx;
-                u32 namlen = (u32)nl;
+                u64 next = host_le64(idx);
+                u32 namlen = host_le32((u32)nl);
 
                 memcpy(head, &next, 8);
                 memcpy(head + 16, &namlen, 4);
@@ -1040,8 +1042,13 @@ u32 w2c_wasi__snapshot__preview1_fd_readdir(struct w2c_wasi__snapshot__preview1 
                 continue;
             }
             memset(head, 0, sizeof head);
-            memcpy(head, &idx, 8);
-            memcpy(head + 16, &nl, 4);
+            {
+                u64 next = host_le64(idx);
+                u32 namlen = host_le32(nl);
+
+                memcpy(head, &next, 8);
+                memcpy(head + 16, &namlen, 4);
+            }
             head[20] = (u8)(e->d_type == DT_DIR ? FT_DIR : FT_REG);
             for (k = 0; k < 24 && at < len; k++) {
                 P(buf)[at++] = head[k];

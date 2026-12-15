@@ -22,6 +22,7 @@
 #include <setjmp.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "wasm-rt.h"
 
@@ -102,6 +103,69 @@ void host_wasi_init(void);
  * (sdk/wasm_heap.c), for the host's own allocations in module memory. */
 uint32_t host_malloc(uint32_t n);
 void host_free(uint32_t addr);
+
+/* The module's memory holds its values in WebAssembly's byte order,
+ * little-endian, on every host: wasm2c (WABT after 58ddc9c, 2026-10-20) swaps
+ * the module's own loads and stores on a big-endian host such as the Xbox
+ * 360.  A number the host reads from or writes into module memory goes
+ * through these; a byte array (a string, file data, pixels in a byte-order
+ * format) needs nothing.  On a little-endian host they are plain copies. */
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+#define HOST_BIG_ENDIAN 1
+static inline uint16_t host_le16(uint16_t v) { return __builtin_bswap16(v); }
+static inline uint32_t host_le32(uint32_t v) { return __builtin_bswap32(v); }
+static inline uint64_t host_le64(uint64_t v) { return __builtin_bswap64(v); }
+#else
+#define HOST_BIG_ENDIAN 0
+static inline uint16_t host_le16(uint16_t v) { return v; }
+static inline uint32_t host_le32(uint32_t v) { return v; }
+static inline uint64_t host_le64(uint64_t v) { return v; }
+#endif
+
+static inline uint32_t host_ld32(uint32_t addr)
+{
+    uint32_t v;
+
+    memcpy(&v, host_ptr(addr, 4), 4);
+    return host_le32(v);
+}
+
+static inline void host_st32(uint32_t addr, uint32_t v)
+{
+    v = host_le32(v);
+    memcpy(host_ptr(addr, 4), &v, 4);
+}
+
+static inline uint64_t host_ld64(uint32_t addr)
+{
+    uint64_t v;
+
+    memcpy(&v, host_ptr(addr, 8), 8);
+    return host_le64(v);
+}
+
+static inline void host_st64(uint32_t addr, uint64_t v)
+{
+    v = host_le64(v);
+    memcpy(host_ptr(addr, 8), &v, 8);
+}
+
+static inline float host_ldf(uint32_t addr)
+{
+    uint32_t u = host_ld32(addr);
+    float f;
+
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static inline void host_stf(uint32_t addr, float f)
+{
+    uint32_t u;
+
+    memcpy(&u, &f, 4);
+    host_st32(addr, u);
+}
 
 /* host/sdl.c: SDL's objects as the small numbers the module holds (one
  * table for SDL and its GPU, host/sdl_gpu.c). */

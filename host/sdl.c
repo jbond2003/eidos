@@ -25,6 +25,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <string.h>
 
 #define SDL_MAIN_HANDLED   /* main() is host/main.c's */
@@ -149,6 +150,75 @@ static u32 str_interned(const char *s)
 
 enum { S_ERROR, S_DRIVER, S_RENDERER, S_KEYS, S_TEXT, S_DROP, S_DROP2, S_MODE };
 
+/* Numbers and small structs in module memory: little-endian there on every
+ * host (host.h), so each goes through a copy in the host's own order. */
+static void out_int(u32 addr, int v)
+{
+    if (addr != 0) {
+        host_st32(addr, (u32)v);
+    }
+}
+
+static void out_float(u32 addr, float v)
+{
+    if (addr != 0) {
+        host_stf(addr, v);
+    }
+}
+
+static const SDL_Rect *in_rect(u32 addr, SDL_Rect *r)
+{
+    if (addr == 0) {
+        return NULL;
+    }
+    r->x = (int)host_ld32(addr);
+    r->y = (int)host_ld32(addr + 4);
+    r->w = (int)host_ld32(addr + 8);
+    r->h = (int)host_ld32(addr + 12);
+    return r;
+}
+
+static void out_rect(u32 addr, const SDL_Rect *r)
+{
+    if (addr != 0) {
+        host_st32(addr, (u32)r->x);
+        host_st32(addr + 4, (u32)r->y);
+        host_st32(addr + 8, (u32)r->w);
+        host_st32(addr + 12, (u32)r->h);
+    }
+}
+
+static const SDL_FRect *in_frect(u32 addr, SDL_FRect *r)
+{
+    if (addr == 0) {
+        return NULL;
+    }
+    r->x = host_ldf(addr);
+    r->y = host_ldf(addr + 4);
+    r->w = host_ldf(addr + 8);
+    r->h = host_ldf(addr + 12);
+    return r;
+}
+
+/* A packed pixel format names its channels by bit position in a number, so
+ * module pixels (little-endian numbers) are the byte-swapped format on a
+ * big-endian host.  Byte-order formats (RGB24) are the same on both. */
+static SDL_PixelFormat host_pixfmt(u32 fmt)
+{
+#if HOST_BIG_ENDIAN
+    switch ((SDL_PixelFormat)fmt) {
+    case SDL_PIXELFORMAT_ABGR8888: return SDL_PIXELFORMAT_RGBA8888;
+    case SDL_PIXELFORMAT_ARGB8888: return SDL_PIXELFORMAT_BGRA8888;
+    case SDL_PIXELFORMAT_XBGR8888: return SDL_PIXELFORMAT_RGBX8888;
+    case SDL_PIXELFORMAT_XRGB8888: return SDL_PIXELFORMAT_BGRX8888;
+    case SDL_PIXELFORMAT_RGBA8888: return SDL_PIXELFORMAT_ABGR8888;
+    case SDL_PIXELFORMAT_BGRA8888: return SDL_PIXELFORMAT_ARGB8888;
+    default: break;
+    }
+#endif
+    return (SDL_PixelFormat)fmt;
+}
+
 /* ------------------------------------------------------------------ */
 /* Init, hints, time                                                   */
 /* ------------------------------------------------------------------ */
@@ -183,8 +253,8 @@ u32 w2c_env_SDL_SetAtomicInt(struct w2c_env *e, u32 a, u32 v)
     u32 old;
 
     (void)e;
-    memcpy(&old, host_ptr(a, 4), 4);
-    memcpy(host_ptr(a, 4), &v, 4);      /* the fibers take turns: no race */
+    old = host_ld32(a);
+    host_st32(a, v);                    /* the fibers take turns: no race */
     return old;
 }
 
@@ -193,7 +263,7 @@ u32 w2c_env_SDL_GetAtomicInt(struct w2c_env *e, u32 a)
     u32 v;
 
     (void)e;
-    memcpy(&v, host_ptr(a, 4), 4);
+    v = host_ld32(a);
     return v;
 }
 
@@ -255,8 +325,13 @@ u32 w2c_env_SDL_GetPrimaryDisplay(struct w2c_env *e) { (void)e; return SDL_GetPr
 
 u32 w2c_env_SDL_GetDisplayUsableBounds(struct w2c_env *e, u32 id, u32 rect)
 {
+    SDL_Rect r = { 0, 0, 0, 0 };
+    bool ok;
+
     (void)e;
-    return SDL_GetDisplayUsableBounds(id, (SDL_Rect *)M(rect));
+    ok = SDL_GetDisplayUsableBounds(id, &r);
+    out_rect(rect, &r);
+    return ok;
 }
 
 u32 w2c_env_SDL_GetDisplayForWindow(struct w2c_env *e, u32 w)
@@ -331,24 +406,37 @@ u64 w2c_env_SDL_GetWindowFlags(struct w2c_env *e, u32 w)
 
 u32 w2c_env_SDL_GetWindowSize(struct w2c_env *e, u32 w, u32 pw, u32 ph)
 {
+    int a = 0, b = 0;
+    bool ok;
+
     (void)e;
-    return SDL_GetWindowSize((SDL_Window *)handle_ptr(w), (int *)M(pw), (int *)M(ph));
+    ok = SDL_GetWindowSize((SDL_Window *)handle_ptr(w), &a, &b);
+    out_int(pw, a);
+    out_int(ph, b);
+    return ok;
 }
 
 u32 w2c_env_SDL_GetWindowSizeInPixels(struct w2c_env *e, u32 w, u32 pw, u32 ph)
 {
+    int a = 0, b = 0;
+    bool ok;
+
     (void)e;
-    return SDL_GetWindowSizeInPixels((SDL_Window *)handle_ptr(w), (int *)M(pw), (int *)M(ph));
+    ok = SDL_GetWindowSizeInPixels((SDL_Window *)handle_ptr(w), &a, &b);
+    out_int(pw, a);
+    out_int(ph, b);
+    return ok;
 }
 
 u32 w2c_env_SDL_GetWindowSafeArea(struct w2c_env *e, u32 w, u32 rect)
 {
     static SDL_Rect last;
-    SDL_Rect *r = (SDL_Rect *)M(rect);
+    SDL_Rect area = { 0, 0, 0, 0 }, *r = &area;
     u32 rc;
 
     (void)e;
     rc = SDL_GetWindowSafeArea((SDL_Window *)handle_ptr(w), r);     /* four ints */
+    out_rect(rect, r);
     if (rc && (r->x != last.x || r->y != last.y || r->w != last.w || r->h != last.h)) {
         last = *r;
         fprintf(stderr, "eidos: safe area now %d,%d %dx%d\n", r->x, r->y, r->w, r->h);
@@ -364,8 +452,14 @@ u32 w2c_env_SDL_SetWindowSize(struct w2c_env *e, u32 w, u32 x, u32 y)
 
 u32 w2c_env_SDL_GetWindowPosition(struct w2c_env *e, u32 w, u32 px, u32 py)
 {
+    int a = 0, b = 0;
+    bool ok;
+
     (void)e;
-    return SDL_GetWindowPosition((SDL_Window *)handle_ptr(w), (int *)M(px), (int *)M(py));
+    ok = SDL_GetWindowPosition((SDL_Window *)handle_ptr(w), &a, &b);
+    out_int(px, a);
+    out_int(py, b);
+    return ok;
 }
 
 u32 w2c_env_SDL_SetWindowPosition(struct w2c_env *e, u32 w, u32 x, u32 y)
@@ -455,7 +549,7 @@ u32 w2c_env_SDL_CreateSurfaceFrom(struct w2c_env *e, u32 w, u32 h, u32 fmt, u32 
 {
     (void)e;
     /* the pixels stay in module memory, which never moves (host/CMakeLists.txt) */
-    return handle_of(SDL_CreateSurfaceFrom((int)w, (int)h, (SDL_PixelFormat)fmt, M(pixels), (int)pitch));
+    return handle_of(SDL_CreateSurfaceFrom((int)w, (int)h, host_pixfmt(fmt), M(pixels), (int)pitch));
 }
 
 void w2c_env_SDL_DestroySurface(struct w2c_env *e, u32 s)
@@ -492,8 +586,14 @@ u32 w2c_env_SDL_GetRendererName(struct w2c_env *e, u32 r)
 
 u32 w2c_env_SDL_GetCurrentRenderOutputSize(struct w2c_env *e, u32 r, u32 pw, u32 ph)
 {
+    int a = 0, b = 0;
+    bool ok;
+
     (void)e;
-    return SDL_GetCurrentRenderOutputSize((SDL_Renderer *)handle_ptr(r), (int *)M(pw), (int *)M(ph));
+    ok = SDL_GetCurrentRenderOutputSize((SDL_Renderer *)handle_ptr(r), &a, &b);
+    out_int(pw, a);
+    out_int(ph, b);
+    return ok;
 }
 
 u32 w2c_env_SDL_SetRenderDrawColor(struct w2c_env *e, u32 r, u32 cr, u32 cg, u32 cb, u32 ca)
@@ -513,15 +613,17 @@ u32 w2c_env_SDL_SetRenderTarget(struct w2c_env *e, u32 r, u32 t)
 
 u32 w2c_env_SDL_RenderTexture(struct w2c_env *e, u32 r, u32 t, u32 src, u32 dst)
 {
+    SDL_FRect a, b;
+
     (void)e;
     return SDL_RenderTexture((SDL_Renderer *)handle_ptr(r), (SDL_Texture *)handle_ptr(t),
-                             (const SDL_FRect *)M(src), (const SDL_FRect *)M(dst));
+                             in_frect(src, &a), in_frect(dst, &b));
 }
 
 u32 w2c_env_SDL_CreateTexture(struct w2c_env *e, u32 r, u32 fmt, u32 access, u32 w, u32 h)
 {
     (void)e;
-    return handle_of(SDL_CreateTexture((SDL_Renderer *)handle_ptr(r), (SDL_PixelFormat)fmt,
+    return handle_of(SDL_CreateTexture((SDL_Renderer *)handle_ptr(r), host_pixfmt(fmt),
                                        (SDL_TextureAccess)access, (int)w, (int)h));
 }
 
@@ -534,8 +636,10 @@ void w2c_env_SDL_DestroyTexture(struct w2c_env *e, u32 t)
 
 u32 w2c_env_SDL_UpdateTexture(struct w2c_env *e, u32 t, u32 rect, u32 pixels, u32 pitch)
 {
+    SDL_Rect r;
+
     (void)e;
-    return SDL_UpdateTexture((SDL_Texture *)handle_ptr(t), (const SDL_Rect *)M(rect), M(pixels), (int)pitch);
+    return SDL_UpdateTexture((SDL_Texture *)handle_ptr(t), in_rect(rect, &r), M(pixels), (int)pitch);
 }
 
 u32 w2c_env_SDL_SetTextureScaleMode(struct w2c_env *e, u32 t, u32 mode)
@@ -656,9 +760,7 @@ u32 w2c_env_SDL_GL_GetSwapInterval(struct w2c_env *e, u32 out)
     bool ok = SDL_GL_GetSwapInterval(&n);
 
     (void)e;
-    if (out != 0) {
-        memcpy(host_ptr(out, 4), &n, 4);
-    }
+    out_int(out, n);
     return ok;
 }
 /* EIDOS_FPS: every 120 frames, the frames per second and how much of a
@@ -709,16 +811,20 @@ u32 w2c_env_SDL_GetKeyboardState(struct w2c_env *e, u32 numkeys)
     const bool *k = SDL_GetKeyboardState(&n);
 
     (void)e;
-    if (numkeys != 0) {
-        memcpy(host_ptr(numkeys, 4), &n, 4);
-    }
+    out_int(numkeys, n);
     return to_module(S_KEYS, k, (size_t)n * sizeof(bool));
 }
 
 u32 w2c_env_SDL_GetMouseState(struct w2c_env *e, u32 px, u32 py)
 {
+    float x = 0, y = 0;
+    SDL_MouseButtonFlags b;
+
     (void)e;
-    return SDL_GetMouseState((float *)M(px), (float *)M(py));
+    b = SDL_GetMouseState(&x, &y);
+    out_float(px, x);
+    out_float(py, y);
+    return b;
 }
 
 u32 w2c_env_SDL_GetMouseFocus(struct w2c_env *e)
@@ -800,17 +906,129 @@ u32 w2c_env_SDL_GetGamepadAxisFromString(struct w2c_env *e, u32 s)
 /* The module's SDL_Event: the same bytes, but a string member sits where
  * a 4-byte pointer puts it (SDL_TextInputEvent: windowID at 16, text at
  * 20; SDL_DropEvent: windowID 16, x 20, y 24, source 28, data 32). */
+#if HOST_BIG_ENDIAN
+/* A big-endian host's SDL_Event, made little-endian in place, field by
+ * field: the members are where the 32-bit layout puts them on both sides
+ * (offsetof), each swapped by its size.  The event kinds are the ones the
+ * port reads (engine/platform, sdk); any other keeps its header only. */
+static void swap_at(u8 *m, size_t off, size_t n)
+{
+    size_t i;
+
+    for (i = 0; i < n / 2; i++) {
+        u8 t = m[off + i];
+
+        m[off + i] = m[off + n - 1 - i];
+        m[off + n - 1 - i] = t;
+    }
+}
+
+#define EV_SW(m, member) swap_at((m), offsetof(SDL_Event, member), sizeof(((SDL_Event *)0)->member))
+
+static void event_le(u8 *m, Uint32 type)
+{
+    EV_SW(m, common.type);
+    EV_SW(m, common.reserved);
+    EV_SW(m, common.timestamp);
+    if (type >= SDL_EVENT_DISPLAY_FIRST && type <= SDL_EVENT_DISPLAY_LAST) {
+        EV_SW(m, display.displayID);
+        EV_SW(m, display.data1);
+        EV_SW(m, display.data2);
+    } else if (type >= SDL_EVENT_WINDOW_FIRST && type <= SDL_EVENT_WINDOW_LAST) {
+        EV_SW(m, window.windowID);
+        EV_SW(m, window.data1);
+        EV_SW(m, window.data2);
+    } else if (type == SDL_EVENT_KEY_DOWN || type == SDL_EVENT_KEY_UP) {
+        EV_SW(m, key.windowID);
+        EV_SW(m, key.which);
+        EV_SW(m, key.scancode);
+        EV_SW(m, key.key);
+        EV_SW(m, key.mod);
+        EV_SW(m, key.raw);
+    } else if (type == SDL_EVENT_KEYBOARD_ADDED || type == SDL_EVENT_KEYBOARD_REMOVED) {
+        EV_SW(m, kdevice.which);
+    } else if (type == SDL_EVENT_MOUSE_MOTION) {
+        EV_SW(m, motion.windowID);
+        EV_SW(m, motion.which);
+        EV_SW(m, motion.state);
+        EV_SW(m, motion.x);
+        EV_SW(m, motion.y);
+        EV_SW(m, motion.xrel);
+        EV_SW(m, motion.yrel);
+    } else if (type == SDL_EVENT_MOUSE_BUTTON_DOWN || type == SDL_EVENT_MOUSE_BUTTON_UP) {
+        EV_SW(m, button.windowID);
+        EV_SW(m, button.which);
+        EV_SW(m, button.x);
+        EV_SW(m, button.y);
+    } else if (type == SDL_EVENT_MOUSE_WHEEL) {
+        EV_SW(m, wheel.windowID);
+        EV_SW(m, wheel.which);
+        EV_SW(m, wheel.x);
+        EV_SW(m, wheel.y);
+        EV_SW(m, wheel.direction);
+        EV_SW(m, wheel.mouse_x);
+        EV_SW(m, wheel.mouse_y);
+        EV_SW(m, wheel.integer_x);
+        EV_SW(m, wheel.integer_y);
+    } else if (type == SDL_EVENT_MOUSE_ADDED || type == SDL_EVENT_MOUSE_REMOVED) {
+        EV_SW(m, mdevice.which);
+    } else if (type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
+        EV_SW(m, gaxis.which);
+        EV_SW(m, gaxis.value);
+    } else if (type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
+        EV_SW(m, gbutton.which);
+    } else if (type == SDL_EVENT_GAMEPAD_ADDED || type == SDL_EVENT_GAMEPAD_REMOVED
+               || type == SDL_EVENT_GAMEPAD_REMAPPED) {
+        EV_SW(m, gdevice.which);
+    } else if (type == SDL_EVENT_FINGER_DOWN || type == SDL_EVENT_FINGER_UP
+               || type == SDL_EVENT_FINGER_MOTION || type == SDL_EVENT_FINGER_CANCELED) {
+        EV_SW(m, tfinger.touchID);
+        EV_SW(m, tfinger.fingerID);
+        EV_SW(m, tfinger.x);
+        EV_SW(m, tfinger.y);
+        EV_SW(m, tfinger.dx);
+        EV_SW(m, tfinger.dy);
+        EV_SW(m, tfinger.pressure);
+        EV_SW(m, tfinger.windowID);
+    }
+}
+#endif
+
+static void st32_at(u8 *m, u32 v)
+{
+    v = host_le32(v);
+    memcpy(m, &v, 4);
+}
+
+static void stf_at(u8 *m, float f)
+{
+    u32 v;
+
+    memcpy(&v, &f, 4);
+    st32_at(m, v);
+}
+
 static void event_to_module(const SDL_Event *ev, u32 out)
 {
     u8 *m = (u8 *)host_ptr(out, sizeof(SDL_Event));
 
     memcpy(m, ev, sizeof(SDL_Event));
+#if HOST_BIG_ENDIAN
+    if (ev->type != SDL_EVENT_TEXT_INPUT && !(ev->type >= SDL_EVENT_DROP_FILE
+                                              && ev->type <= SDL_EVENT_DROP_POSITION)) {
+        event_le(m, ev->type);
+    } else {
+        EV_SW(m, common.type);
+        EV_SW(m, common.reserved);
+        EV_SW(m, common.timestamp);
+    }
+#endif
     switch (ev->type) {
     case SDL_EVENT_TEXT_INPUT: {
         u32 t = str_to_module(S_TEXT, ev->text.text);
 
-        memcpy(m + 16, &ev->text.windowID, 4);
-        memcpy(m + 20, &t, 4);
+        st32_at(m + 16, ev->text.windowID);
+        st32_at(m + 20, t);
         break;
     }
     case SDL_EVENT_DROP_FILE:
@@ -821,11 +1039,11 @@ static void event_to_module(const SDL_Event *ev, u32 out)
         u32 src = str_to_module(S_DROP2, ev->drop.source);
         u32 data = str_to_module(S_DROP, ev->drop.data);
 
-        memcpy(m + 16, &ev->drop.windowID, 4);
-        memcpy(m + 20, &ev->drop.x, 4);
-        memcpy(m + 24, &ev->drop.y, 4);
-        memcpy(m + 28, &src, 4);
-        memcpy(m + 32, &data, 4);
+        st32_at(m + 16, ev->drop.windowID);
+        stf_at(m + 20, ev->drop.x);
+        stf_at(m + 24, ev->drop.y);
+        st32_at(m + 28, src);
+        st32_at(m + 32, data);
         break;
     }
     default:
@@ -894,6 +1112,13 @@ u32 w2c_env_SDL_PushEvent(struct w2c_env *e, u32 in)
 
     (void)e;
     memcpy(&ev, host_ptr(in, sizeof(SDL_Event)), sizeof(SDL_Event));
+#if HOST_BIG_ENDIAN
+    {
+        Uint32 type = host_le32(ev.type);
+
+        event_le((u8 *)&ev, type);   /* the same swaps turn it back */
+    }
+#endif
     return SDL_PushEvent(&ev);      /* the port pushes no string events */
 }
 
@@ -909,8 +1134,19 @@ void w2c_env_SDL_SetEventEnabled(struct w2c_env *e, u32 type, u32 on)
 
 u32 w2c_env_SDL_GetAudioDeviceFormat(struct w2c_env *e, u32 dev, u32 spec, u32 frames)
 {
+    SDL_AudioSpec as = { 0, 0, 0 };
+    int n = 0;
+    bool ok;
+
     (void)e;
-    return SDL_GetAudioDeviceFormat(dev, (SDL_AudioSpec *)M(spec), (int *)M(frames));
+    ok = SDL_GetAudioDeviceFormat(dev, &as, &n);
+    if (spec != 0) {
+        host_st32(spec, (u32)as.format);
+        host_st32(spec + 4, (u32)as.channels);
+        host_st32(spec + 8, (u32)as.freq);
+    }
+    out_int(frames, n);
+    return ok;
 }
 
 u32 w2c_env_SDL_OpenAudioDeviceStream(struct w2c_env *e, u32 dev, u32 spec, u32 cb, u32 user)
@@ -921,7 +1157,17 @@ u32 w2c_env_SDL_OpenAudioDeviceStream(struct w2c_env *e, u32 dev, u32 spec, u32 
         fprintf(stderr, "eidos: an audio callback cannot run in this build (push mode only)\n");
         return 0;
     }
-    g_audio = SDL_OpenAudioDeviceStream(dev, (const SDL_AudioSpec *)M(spec), NULL, NULL);
+    {
+        /* The module's spec, three ints.  Its format is a constant of the
+         * module's own byte order (SDL_AUDIO_S16 is S16LE there), so its
+         * samples are read right on any host. */
+        SDL_AudioSpec as;
+
+        as.format = (SDL_AudioFormat)host_ld32(spec);
+        as.channels = (int)host_ld32(spec + 4);
+        as.freq = (int)host_ld32(spec + 8);
+        g_audio = SDL_OpenAudioDeviceStream(dev, spec != 0 ? &as : NULL, NULL, NULL);
+    }
     return handle_of(g_audio);
 }
 
