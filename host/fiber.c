@@ -40,6 +40,11 @@
                              || defined(__SWITCH__))
 #define HOST_FIBER_ASM 1
 #endif
+/* 32-bit PowerPC: the Xbox 360 (xsdk, whose C library has no ucontext) and
+ * the big-endian check under QEMU. */
+#if defined(__powerpc__) && !defined(__powerpc64__)
+#define HOST_FIBER_ASM 1
+#endif
 
 #define FIBERS_MAX   64
 #if defined(__SWITCH__)
@@ -120,6 +125,88 @@ static void native_free(NativeFiber f) { DeleteFiber(f); }
 #define ASM_NAME(n) #n
 #endif
 
+#if defined(__powerpc__)
+
+/* host_ctx_swap(&from->sp, to->sp) on 32-bit PowerPC.  A frame of
+ * PPC_FRAME bytes is pushed on the stack being left (above r1: the Xbox
+ * 360 writes below r1 on an interrupt) and holds what a call must keep:
+ *
+ *   16   v14..v31   18 x 16   (the 360's convention keeps v14-v31; SysV
+ *                              keeps v20-v31: saving all of them is safe)
+ *   304  r14..r31   18 x 8    (whole 64-bit registers under xsdk's
+ *                              -mcall-xsdk; the low word elsewhere)
+ *   448  f14..f31   18 x 8
+ *   592  LR, 600 CR
+ *
+ * r1 is stored through r3 and the other stack's r1 taken from r4; its
+ * frame is popped the same way, and blr goes to its saved LR.  A new
+ * fiber's frame (native_create) has host_ctx_entry as LR and its id in
+ * r14. */
+#define PPC_FRAME     608
+#define PPC_OFF_GPR   304
+#define PPC_OFF_LR    592
+#if defined(_CALL_XSDK)
+#define PPC_ST "std"
+#define PPC_LD "ld"
+#else
+#define PPC_ST "stw"
+#define PPC_LD "lwz"
+#endif
+#define PPC_STR_(x) #x
+#define PPC_STR(x) PPC_STR_(x)
+#define PPC_VEC(op, n, off) "    li 11," #off "\n    " op " " #n ",1,11\n"
+#define PPC_GPR(op, n, off) "    " op " " #n "," #off "(1)\n"
+#define PPC_FPR(op, n, off) "    " op " " #n "," #off "(1)\n"
+#define PPC_ALL(VEC, GPR, FPR, vop, gop, fop) \
+    VEC(vop, 14, 16) VEC(vop, 15, 32) VEC(vop, 16, 48) VEC(vop, 17, 64) \
+    VEC(vop, 18, 80) VEC(vop, 19, 96) VEC(vop, 20, 112) VEC(vop, 21, 128) \
+    VEC(vop, 22, 144) VEC(vop, 23, 160) VEC(vop, 24, 176) VEC(vop, 25, 192) \
+    VEC(vop, 26, 208) VEC(vop, 27, 224) VEC(vop, 28, 240) VEC(vop, 29, 256) \
+    VEC(vop, 30, 272) VEC(vop, 31, 288) \
+    GPR(gop, 14, 304) GPR(gop, 15, 312) GPR(gop, 16, 320) GPR(gop, 17, 328) \
+    GPR(gop, 18, 336) GPR(gop, 19, 344) GPR(gop, 20, 352) GPR(gop, 21, 360) \
+    GPR(gop, 22, 368) GPR(gop, 23, 376) GPR(gop, 24, 384) GPR(gop, 25, 392) \
+    GPR(gop, 26, 400) GPR(gop, 27, 408) GPR(gop, 28, 416) GPR(gop, 29, 424) \
+    GPR(gop, 30, 432) GPR(gop, 31, 440) \
+    FPR(fop, 14, 448) FPR(fop, 15, 456) FPR(fop, 16, 464) FPR(fop, 17, 472) \
+    FPR(fop, 18, 480) FPR(fop, 19, 488) FPR(fop, 20, 496) FPR(fop, 21, 504) \
+    FPR(fop, 22, 512) FPR(fop, 23, 520) FPR(fop, 24, 528) FPR(fop, 25, 536) \
+    FPR(fop, 26, 544) FPR(fop, 27, 552) FPR(fop, 28, 560) FPR(fop, 29, 568) \
+    FPR(fop, 30, 576) FPR(fop, 31, 584)
+
+void host_ctx_swap(void **save, void *load);
+void host_ctx_entry(void);
+
+__asm__(".text\n"
+        ".p2align 2\n"
+        ".globl host_ctx_swap\n"
+        "host_ctx_swap:\n"
+        "    stwu 1,-" PPC_STR(PPC_FRAME) "(1)\n"
+        PPC_ALL(PPC_VEC, PPC_GPR, PPC_FPR, "stvx", PPC_ST, "stfd")
+        "    mflr 0\n"
+        "    " PPC_ST " 0,592(1)\n"
+        "    mfcr 0\n"
+        "    stw 0,600(1)\n"
+        "    stw 1,0(3)\n"
+        "    mr 1,4\n"
+        PPC_ALL(PPC_VEC, PPC_GPR, PPC_FPR, "lvx", PPC_LD, "lfd")
+        "    " PPC_LD " 0,592(1)\n"
+        "    mtlr 0\n"
+        "    lwz 0,600(1)\n"
+        "    mtcrf 0xff,0\n"
+        "    addi 1,1," PPC_STR(PPC_FRAME) "\n"
+        "    blr\n"
+        ".globl host_ctx_entry\n"
+        "host_ctx_entry:\n"
+        "    li 0,0\n"
+        "    stwu 0,-16(1)\n"         /* a frame whose back chain is 0 */
+        "    stw 0,0(1)\n"
+        "    mr 3,14\n"
+        "    bl fiber_run\n"
+        "    trap\n");
+
+#else
+
 /* host_ctx_swap(&from->sp, to->sp): the registers a call must keep (x19 to
  * x30, d8 to d15) go on the stack being left, whose pointer is stored; the
  * other stack's are loaded the same way, and its x30 is where it returns.
@@ -166,6 +253,8 @@ __asm__(".text\n"
         "    bl " ASM_NAME(fiber_run) "\n"
         "    brk #0\n");
 
+#endif /* __powerpc__ */
+
 static struct { void *sp; void *stack; } g_main_fiber;
 
 #if defined(__ANDROID__)
@@ -211,10 +300,39 @@ static NativeFiber native_create(int id)
     if (f == NULL || (f->stack = stack_alloc(id)) == NULL) {
         return NULL;
     }
+#if defined(__powerpc__)
+    {
+        /* 32 bytes of zeros above the frame: host_ctx_entry's r1 points
+         * there, its back chain 0 ends the frame chain. */
+        unsigned char *fr = (unsigned char *)((((uintptr_t)f->stack + NATIVE_STACK)
+                                               & ~(uintptr_t)15) - 32u - PPC_FRAME);
+
+        memset(fr, 0, PPC_FRAME + 32u);
+#if defined(_CALL_XSDK)
+        {
+            uint64_t id64 = (uint64_t)(uint32_t)id;
+            uint64_t lr64 = (uint64_t)(uintptr_t)host_ctx_entry;
+
+            memcpy(fr + PPC_OFF_GPR, &id64, 8);         /* r14 */
+            memcpy(fr + PPC_OFF_LR, &lr64, 8);          /* LR */
+        }
+#else
+        {
+            uint32_t id32 = (uint32_t)id;
+            uint32_t lr32 = (uint32_t)(uintptr_t)host_ctx_entry;
+
+            memcpy(fr + PPC_OFF_GPR, &id32, 4);         /* r14 */
+            memcpy(fr + PPC_OFF_LR, &lr32, 4);          /* LR */
+        }
+#endif
+        frame = (void **)fr;
+    }
+#else
     frame = (void **)((((uintptr_t)f->stack + NATIVE_STACK) & ~(uintptr_t)15) - 160u);
     memset(frame, 0, 160);
     frame[0] = (void *)(intptr_t)id;            /* x19 */
     frame[11] = (void *)host_ctx_entry;         /* x30 */
+#endif
     f->sp = frame;
     return f;
 }
