@@ -199,8 +199,9 @@ __asm__(".text\n"
         ".globl host_ctx_entry\n"
         "host_ctx_entry:\n"
         "    li 0,0\n"
-        "    stwu 0,-16(1)\n"         /* a frame whose back chain is 0 */
-        "    stw 0,0(1)\n"
+        "    stwu 0,-80(1)\n"         /* a frame whose back chain is 0, with */
+        "    stw 0,0(1)\n"            /* 64 bytes past its 8 for fiber_run to */
+                                     /* spill r3-r10 into under -mcall-xsdk */
         "    mr 3,14\n"
         "    bl fiber_run\n"
         "    trap\n");
@@ -303,7 +304,8 @@ static NativeFiber native_create(int id)
 #if defined(__powerpc__)
     {
         /* 32 bytes of zeros above the frame: host_ctx_entry's r1 points
-         * there, its back chain 0 ends the frame chain. */
+         * there and it pushes an 80-byte frame below, whose back chain 0
+         * ends the frame chain. */
         unsigned char *fr = (unsigned char *)((((uintptr_t)f->stack + NATIVE_STACK)
                                                & ~(uintptr_t)15) - 32u - PPC_FRAME);
 
