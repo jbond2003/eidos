@@ -40,6 +40,15 @@
 #include <fcntl.h>
 #include <unistd.h>
 #endif
+/* The Xbox 360 (xsdk) the same way: the folder default.xex was started
+ * from (game:/), no OpenGL (SDL's software renderer, shown by
+ * host/xsdk/xsdk_video.c) and the two DS screens (docs/xbox360.md). */
+#if defined(__XSDK__)
+#define HOST_MOBILE 1
+#include <fcntl.h>
+#include <unistd.h>
+#include "xsdk/xsdk_host.h"
+#endif
 
 #include "host.h"
 
@@ -65,7 +74,18 @@ struct w2c_env g_env;
 u64 w2c_env_clock(struct w2c_env *e)
 {
     (void)e;
+#if defined(__XSDK__)
+    {
+        /* xsdk's C library has no times(), which clock() needs: the
+         * monotonic clock, a title being the console's only program */
+        struct timespec ts;
+
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (u64)ts.tv_sec * 1000000000u + (u64)ts.tv_nsec;
+    }
+#else
     return (u64)clock() * (u64)(1000000000u / CLOCKS_PER_SEC);
+#endif
 }
 
 /* The ROM dialog (install/picker.h), the platform's own. */
@@ -197,7 +217,7 @@ u64 w2c_eidos_tz_offset(struct w2c_eidos *e, u64 t)
     if (localtime_r(&tt, &lt) == NULL) {
         return 0;
     }
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) || defined(__XSDK__)
     {
         /* newlib has no timegm: the local fields counted as UTC by hand
          * (days from 1970 by the civil calendar) */
@@ -378,7 +398,7 @@ static DWORD WINAPI stall_watch(LPVOID arg)
 #endif
 
 #if defined(HOST_MOBILE)
-#if !defined(__SWITCH__)
+#if !defined(__SWITCH__) && !defined(__XSDK__)
 /*
  * The player's folder on a phone (not the Switch, whose sdmc:/switch/eidos
  * is already a folder the player opens, and whose SDL has none of the
@@ -528,7 +548,7 @@ static void migrate_profiles(const char *old_dir, const char *new_dir)
         }
     }
 }
-#endif /* !__SWITCH__ */
+#endif /* !__SWITCH__ && !__XSDK__ */
 
 /* The game's arguments on a phone: its data in the app's own folder
  * (SDL_GetPrefPath: Android's internal files, iOS's sandbox) and its
@@ -550,7 +570,13 @@ static char **mobile_args(int *argc)
 {
     static char *argv[64];
     static char data[1024], prof[1024], file[1024], line[1024];
+#if defined(__XSDK__)
+    /* the folder default.xex was started from; stderr is already xsdk's
+     * log there (<title>.log) */
+    const char *pref = "game:/";
+#else
     const char *pref = SDL_GetPrefPath("eidos", "eidos");
+#endif
     int n = 0;
     FILE *f;
 
@@ -558,7 +584,11 @@ static char **mobile_args(int *argc)
         pref = "./";
     }
     snprintf(file, sizeof file, "%sstderr.txt", pref);
+#if defined(__XSDK__)
+    if (0) {
+#else
     if (getenv("EIDOS_MOBILE_CONSOLE") == NULL) {
+#endif
         /* The output descriptors themselves, which the game's writes go to:
          * an app started by a tool (xcrun devicectl) has them on a pipe no
          * one reads, and a full pipe stopped the game in its next message.
@@ -597,7 +627,7 @@ static char **mobile_args(int *argc)
     snprintf(prof, sizeof prof, "%sprofile", pref);
     setenv("EIDOS_HOME", data, 1);
     {
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) || defined(__XSDK__)
         const char *user = NULL;
 #else
         const char *user = public_user_dir();
@@ -622,15 +652,29 @@ static char **mobile_args(int *argc)
     argv[n++] = "eidos";
     argv[n++] = "--no-window";
     argv[n++] = "--layout";
+#if defined(__XSDK__)
+    argv[n++] = "vertical";        /* the DS's two screens, one above the other */
+#else
     argv[n++] = "one";
+#endif
     argv[n++] = "--window";
     argv[n++] = "--standalone";    /* no launcher here: the game's own mod manager */
+#if defined(__XSDK__)
+    /* SDL's software renderer in an offscreen window the TV frame's size,
+     * which host/xsdk/xsdk_video.c shows; a controller, no touch */
+    setenv("EIDOS_RENDERER", "sdl", 1);
+    setenv("EIDOS_WINDOW_SIZE", "1280x720", 1);
+    setenv("EIDOS_CONSOLE", "Xbox 360", 1);
+    setenv("EIDOS_ROM_FOLDER", "game:/", 1);
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
+#else
     /* A phone draws with OpenGL ES and is played by touch: the hints show the DS's own button
      * letters (a connected pad still shows its own).  Android's curved
      * screens also get a margin of 2% a side inside the safe area. */
     setenv("EIDOS_TOUCH_DEVICE", "1", 1);
+#endif
     /* the 3D renderer's choices for OpenGL ES (engine/platform/plat_gl3d.c) */
-#if !defined(__SWITCH__)    /* the Switch tries desktop OpenGL first (host/sdl.c) */
+#if !defined(__SWITCH__) && !defined(__XSDK__)    /* the Switch tries desktop OpenGL first (host/sdl.c) */
     setenv("EIDOS_GL_ES", "1", 1);
 #endif
 #if defined(__ANDROID__)
@@ -772,6 +816,17 @@ int main(int argc, char **argv)
 #endif
 #if defined(__ANDROID__)
     return run_on_fiber_stack(argc, argv);
+#elif defined(__XSDK__)
+    {
+        int rc;
+
+        if (host_xsdk_video_open(NULL, NULL) != 0) {
+            return 1;
+        }
+        rc = host_run(argc, argv);
+        host_xsdk_video_close();
+        return rc;
+    }
 #else
     return host_run(argc, argv);
 #endif

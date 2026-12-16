@@ -603,7 +603,23 @@ u32 w2c_env_SDL_SetRenderDrawColor(struct w2c_env *e, u32 r, u32 cr, u32 cg, u32
 }
 
 u32 w2c_env_SDL_RenderClear(struct w2c_env *e, u32 r) { (void)e; return SDL_RenderClear((SDL_Renderer *)handle_ptr(r)); }
+#if defined(__XSDK__)
+#include "xsdk/xsdk_host.h"
+/* The Xbox 360 has no window on a screen: the frame SDL's software
+ * renderer drew goes to the TV (host/xsdk/xsdk_video.c). */
+u32 w2c_env_SDL_RenderPresent(struct w2c_env *e, u32 r)
+{
+    SDL_Renderer *ren = (SDL_Renderer *)handle_ptr(r);
+    bool ok;
+
+    (void)e;
+    ok = SDL_RenderPresent(ren);
+    host_xsdk_present_window(SDL_GetRenderWindow(ren));
+    return ok;
+}
+#else
 u32 w2c_env_SDL_RenderPresent(struct w2c_env *e, u32 r) { (void)e; return SDL_RenderPresent((SDL_Renderer *)handle_ptr(r)); }
+#endif
 
 u32 w2c_env_SDL_SetRenderTarget(struct w2c_env *e, u32 r, u32 t)
 {

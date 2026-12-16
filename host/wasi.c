@@ -649,7 +649,7 @@ u32 w2c_wasi__snapshot__preview1_fd_fdstat_set_flags(struct w2c_wasi__snapshot__
 u32 w2c_wasi__snapshot__preview1_fd_renumber(struct w2c_wasi__snapshot__preview1 *w, u32 from, u32 to)
 {
     (void)w;
-#if !defined(__SWITCH__)    /* (a console has no command line to give the option on) */
+#if !defined(__SWITCH__) && !defined(__XSDK__)    /* (a console has no command line to give the option on) */
     if ((to == 1u || to == 2u) && from >= 4u && from < FDS_MAX && g_fd[from].used && !g_fd[from].is_dir) {
         /* The game reopens its output or its error stream on a file (freopen: the --mod-log option).  The host
          * writes those two streams itself (io_rw_here), so the host's own stream goes to the file, and what the

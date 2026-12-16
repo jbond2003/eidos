@@ -41,7 +41,13 @@
 #define PAR_MAX_WORKERS 7
 #define PAR_QUEUE      256u
 #define PAR_STACK      (1u * 1024u * 1024u)        /* module stack per worker */
+#if defined(__XSDK__)
+/* the Xbox 360's 512 MiB is shared by everything: the fibers' size
+ * (host/fiber.c), not measured against the compositor's depth yet */
+#define PAR_NATIVE     (4u * 1024u * 1024u)        /* native stack per worker */
+#else
 #define PAR_NATIVE     (16u * 1024u * 1024u)       /* native stack per worker */
+#endif
 
 typedef struct Worker {
     SDL_Thread *thread;

@@ -40,16 +40,20 @@
                              || defined(__SWITCH__))
 #define HOST_FIBER_ASM 1
 #endif
-/* 32-bit PowerPC: the Xbox 360 (xsdk, whose C library has no ucontext) and
- * the big-endian check under QEMU. */
-#if defined(__powerpc__) && !defined(__powerpc64__)
+/* 32-bit PowerPC: the Xbox 360 (xsdk, whose C library has no ucontext, and
+ * whose GCC names the CPU __PPC__ only) and the big-endian check under
+ * QEMU. */
+#if (defined(__powerpc__) || defined(__PPC__)) && !defined(__powerpc64__)
+#define HOST_PPC32 1
 #define HOST_FIBER_ASM 1
 #endif
 
 #define FIBERS_MAX   64
-#if defined(__SWITCH__)
+#if defined(__SWITCH__) || defined(__XSDK__)
 /* Horizon's heap is committed when allocated (no pages made on first
- * touch), so each fiber's stack costs its whole size at once. */
+ * touch), so each fiber's stack costs its whole size at once.  The Xbox
+ * 360 takes the Switch's size too (its 512 MiB is shared by everything;
+ * whether its heap commits on touch is not measured). */
 #define NATIVE_STACK (4u * 1024u * 1024u)
 #else
 #define NATIVE_STACK (16u * 1024u * 1024u)   /* reserved; committed as used */
@@ -125,7 +129,7 @@ static void native_free(NativeFiber f) { DeleteFiber(f); }
 #define ASM_NAME(n) #n
 #endif
 
-#if defined(__powerpc__)
+#if defined(HOST_PPC32)
 
 /* host_ctx_swap(&from->sp, to->sp) on 32-bit PowerPC.  A frame of
  * PPC_FRAME bytes is pushed on the stack being left (above r1: the Xbox
@@ -254,7 +258,7 @@ __asm__(".text\n"
         "    bl " ASM_NAME(fiber_run) "\n"
         "    brk #0\n");
 
-#endif /* __powerpc__ */
+#endif /* HOST_PPC32 */
 
 static struct { void *sp; void *stack; } g_main_fiber;
 
@@ -301,7 +305,7 @@ static NativeFiber native_create(int id)
     if (f == NULL || (f->stack = stack_alloc(id)) == NULL) {
         return NULL;
     }
-#if defined(__powerpc__)
+#if defined(HOST_PPC32)
     {
         /* 32 bytes of zeros above the frame: host_ctx_entry's r1 points
          * there and it pushes an 80-byte frame below, whose back chain 0
