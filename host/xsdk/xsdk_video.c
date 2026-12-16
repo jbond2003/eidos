@@ -194,6 +194,26 @@ int host_xsdk_video_open(uint32_t *w, uint32_t *h)
     return 0;
 }
 
+static unsigned g_presents;
+
+int host_xsdk_frame_size(uint32_t *w, uint32_t *h)
+{
+    if (!g.open) {
+        return 0;
+    }
+    *w = g.w;
+    *h = g.h;
+    return 1;
+}
+
+/* A frame xsdk_sdlgpu.c presented: the same "frame:" line of timings (its
+ * uploads, waits and GPU commands are in the game's part). */
+void host_xsdk_frame_presented(void)
+{
+    g_presents++;
+    stats(SDL_GetPerformanceCounter(), 0, 0);
+}
+
 void host_xsdk_video_close(void)
 {
     if (g.open) {

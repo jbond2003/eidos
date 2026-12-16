@@ -375,6 +375,13 @@ u32 w2c_env_SDL_GetCurrentDisplayMode(struct w2c_env *e, u32 id)
 u32 w2c_env_SDL_CreateWindow(struct w2c_env *e, u32 title, u32 w, u32 h, u64 flags)
 {
     (void)e;
+#if defined(__XSDK__)
+    /* no OpenGL on the console: the module's OpenGL imports would stop the
+     * game, so its OpenGL window is refused and it takes another path */
+    if (flags & SDL_WINDOW_OPENGL) {
+        return 0;
+    }
+#endif
 #if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_IOS)
     /* A phone has one screen-sized window (the setup window's too), with
      * the system's bars hidden rather than drawn over it. */

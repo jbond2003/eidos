@@ -660,9 +660,11 @@ static char **mobile_args(int *argc)
     argv[n++] = "--window";
     argv[n++] = "--standalone";    /* no launcher here: the game's own mod manager */
 #if defined(__XSDK__)
-    /* SDL's software renderer in an offscreen window the TV frame's size,
-     * which host/xsdk/xsdk_video.c shows; a controller, no touch */
-    setenv("EIDOS_RENDERER", "sdl", 1);
+    /* eidos's SDL3 GPU backend, its GPU calls drawn by the console's GPU
+     * (host/xsdk/xsdk_sdlgpu.c), in an offscreen window the TV frame's
+     * size; env.txt's EIDOS_RENDERER=sdl is SDL's software renderer, which
+     * host/xsdk/xsdk_video.c shows.  A controller, no touch. */
+    setenv("EIDOS_RENDERER", "gpu", 1);
     setenv("EIDOS_WINDOW_SIZE", "1280x720", 1);
     setenv("EIDOS_CONSOLE", "Xbox 360", 1);
     setenv("EIDOS_ROM_FOLDER", "game:/", 1);

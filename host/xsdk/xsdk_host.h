@@ -7,6 +7,9 @@
 /* xsdk_video.c: the TV's frame, opened once at start */
 int host_xsdk_video_open(uint32_t *w, uint32_t *h);
 void host_xsdk_video_close(void);
+/* the TV frame's size, 0 when the video isn't open; a frame xsdk_sdlgpu.c presented */
+int host_xsdk_frame_size(uint32_t *w, uint32_t *h);
+void host_xsdk_frame_presented(void);
 
 /* The game's renderer calls, drawn by the GPU (host/sdl.c hands them over).
  * A texture in a format the GPU path doesn't take gets NULL, and stays
