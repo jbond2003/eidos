@@ -265,6 +265,8 @@ static u32 g_fence_serial[SUBMITS];
 /* the pass and the bindings */
 static struct {
     int on, ok;
+    int tiled;                          /* recorded once, run a band at a time (past eDRAM) */
+    float clear[3][4];
     u32 w, h, n;
     XTex *ct[4];
     int store[4];
@@ -809,6 +811,17 @@ u32 w2c_env_SDL_CreateGPUTexture(struct w2c_env *e, u32 dev, u32 info)
             return 0;
         }
         xsdk_texture_base_at_corner(&t->copy[i]);
+        {
+            /* cleared: a texture read before anything is drawn or uploaded
+             * into it shows nothing rather than old memory */
+            volatile uint32_t *px = t->copy[i].texels;
+            u32 k;
+
+            for (k = 0; k < t->copy[i].size_bytes / 4u; k++) {
+                px[k] = 0;
+            }
+            xsdk_gpu_invalidate(t->copy[i].address, t->copy[i].size_bytes);
+        }
     }
     return OBJ(t);
 }
@@ -1328,6 +1341,78 @@ static void copy_quad(const XsdkTexture *src, const XsdkSamplerState *smp, const
 
 static const float k_whole[4] = { 0.f, 0.f, 1.f, 1.f };
 
+/* A pass past eDRAM's tiles (the 3D at 1024x768 is 3 targets and depth):
+ * its draws are recorded once and run a band of rows at a time, each band
+ * resolved into its rows of the textures (xsdk_gpu_begin_tiles).  The
+ * resolves clear each band for the next, to the pass's clear colours and
+ * depth, so only passes that clear or don't care are taken. */
+enum { TILE_DWORDS = 512u * 1024u };
+static XsdkCommandBuffer g_tcb[2];
+static u32 g_tcb_used[2];
+static int g_tcb_next;
+
+static u32 begin_tiled(u32 targets, u32 n, const XsdkColorTarget *ct, int has_depth, float cdepth, u8 cstencil)
+{
+    XsdkTiling t;
+    XsdkCommandBuffer *cb;
+    NTSTATUS st;
+    u32 i;
+
+    for (i = 0; i < n; i++) {
+        if (F32(targets + i * (u32)sizeof(WColorTargetInfo), WColorTargetInfo, load_op) == SDL_GPU_LOADOP_LOAD) {
+            SAY_ONCE("eidos360: GPU: a %ux%u pass past eDRAM that loads its targets is not drawn",
+                     (unsigned)g_p.w, (unsigned)g_p.h);
+            return OBJ(&g_p);
+        }
+    }
+    memset(&t, 0, sizeof t);
+    t.width = g_p.w;
+    t.height = g_p.h;
+    t.samples = 1;
+    for (i = 0; i < n; i++) {
+        t.targets[i].format = ct[i].format;
+    }
+    t.count = n;
+    t.depth = has_depth;
+    if (xsdk_gpu_tiling_bands(&t) == 0) {
+        SAY_ONCE("eidos360: GPU: a %ux%u pass of %u targets can't be drawn in bands", (unsigned)g_p.w,
+                 (unsigned)g_p.h, (unsigned)n);
+        return OBJ(&g_p);
+    }
+    cb = &g_tcb[g_tcb_next];
+    if (cb->dwords == NULL) {
+        st = xsdk_gpu_command_buffer_create(cb, TILE_DWORDS);
+        if (!NT_SUCCESS(st)) {
+            SAY_ONCE("eidos360: GPU: no memory to record a pass in bands: 0x%08X", (unsigned)st);
+            return OBJ(&g_p);
+        }
+    }
+    wait_serial(g_tcb_used[g_tcb_next]);
+    g_tcb_used[g_tcb_next] = g_serial;
+    g_tcb_next ^= 1;
+    xsdk_gpu_set_depth_clear(cdepth, cstencil);
+    st = xsdk_gpu_begin_tiles(&t, cb);
+    if (!NT_SUCCESS(st)) {
+        SAY_ONCE("eidos360: GPU: xsdk_gpu_begin_tiles failed: 0x%08X", (unsigned)st);
+        return OBJ(&g_p);
+    }
+    xsdk_gpu_set_viewport(0.f, 0.f, (float)g_p.w, (float)g_p.h, 0.f, 1.f);
+    xsdk_gpu_set_scissor(0, 0, g_p.w, g_p.h);
+    {
+        static int said;
+
+        if (!said) {
+            said = 1;
+            xsdk_log_write("eidos360: GPU: a %ux%u pass of %u targets is drawn in %u bands", (unsigned)g_p.w,
+                           (unsigned)g_p.h, (unsigned)n, (unsigned)xsdk_gpu_tiling_bands(&t));
+        }
+    }
+    g_edram.tex = NULL;
+    g_p.tiled = 1;
+    g_p.ok = 1;
+    return OBJ(&g_p);
+}
+
 u32 w2c_env_SDL_BeginGPURenderPass(struct w2c_env *e, u32 cmd, u32 targets, u32 n, u32 depth)
 {
     XsdkColorTarget ct[4];
@@ -1391,17 +1476,16 @@ u32 w2c_env_SDL_BeginGPURenderPass(struct w2c_env *e, u32 cmd, u32 targets, u32 
         return OBJ(&g_p);
     }
     depth_tile = tile;
-    if (tile + xsdk_gpu_target_tiles(w, h) > XSDK_EDRAM_TILES) {
-        SAY_ONCE("eidos360: GPU: a %ux%u pass of %u targets is past eDRAM: not drawn", (unsigned)w, (unsigned)h,
-                 (unsigned)n);
-        return OBJ(&g_p);
-    }
     if (g_p.ct[0]->swap) {
         SAY_ONCE("eidos360: GPU: a pass into the swapchain is not drawn");
         return OBJ(&g_p);
     }
     g_p.w = w;
     g_p.h = h;
+    memcpy(g_p.clear, clear, sizeof clear);
+    if (tile + xsdk_gpu_target_tiles(w, h) > XSDK_EDRAM_TILES) {
+        return begin_tiled(targets, n, ct, depth != 0, cdepth, cstencil);
+    }
     xsdk_gpu_set_targets(w, h, ct, n, depth_tile);
     xsdk_gpu_set_viewport(0.f, 0.f, (float)w, (float)h, 0.f, 1.f);
     xsdk_gpu_set_scissor(0, 0, w, h);
@@ -1437,6 +1521,32 @@ void w2c_env_SDL_EndGPURenderPass(struct w2c_env *e, u32 pass)
     u32 i;
 
     (void)e;
+    if (g_p.ok && g_p.tiled) {
+        XsdkTileResolve r[4];
+        u32 k = 0;
+        NTSTATUS st;
+
+        memset(r, 0, sizeof r);
+        for (i = 0; i < g_p.n; i++) {
+            XTex *t = g_p.ct[i];
+
+            if (g_p.store[i] && t != NULL) {
+                r[k].target = i;
+                r[k].texture = &t->copy[t->cur];
+                memcpy(r[k].clear_rgba, g_p.clear[i], sizeof r[k].clear_rgba);
+                t->used[t->cur] = g_serial;
+                k++;
+            }
+        }
+        st = xsdk_gpu_end_tiles(r, k);
+        if (!NT_SUCCESS(st)) {
+            SAY_ONCE("eidos360: GPU: a pass in bands was not drawn (0x%08X): too many draws to record?",
+                     (unsigned)st);
+        }
+        g_p.on = g_p.ok = g_p.tiled = 0;
+        host_handle_drop(pass);
+        return;
+    }
     if (g_p.ok) {
         for (i = 0; i < g_p.n; i++) {
             XTex *t = g_p.ct[i];
