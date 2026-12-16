@@ -226,6 +226,7 @@ typedef struct XTex {
     XsdkTexture copy[COPIES];
     u32 used[COPIES];                   /* the submit serial that last read or wrote each */
     u32 target_format;                  /* XSDK_TARGET_* */
+    u8 *shadow;                         /* what the CPU uploaded, whole (not a target's: UploadToGPUTexture) */
 } XTex;
 
 typedef struct {
@@ -1056,6 +1057,7 @@ void w2c_env_SDL_ReleaseGPUTexture(struct w2c_env *e, u32 dev, u32 obj)
         if (g_edram.tex == t) {
             g_edram.tex = NULL;
         }
+        free(t->shadow);
         free(t);
     }
     host_handle_drop(obj);
@@ -1248,7 +1250,7 @@ void w2c_env_SDL_UploadToGPUTexture(struct w2c_env *e, u32 cp, u32 src, u32 dst,
     u32 x = F32(dst, WTextureRegion, x), y = F32(dst, WTextureRegion, y);
     u32 w = F32(dst, WTextureRegion, w), h = F32(dst, WTextureRegion, h);
     u32 bpp, row;
-    int c;
+    int c, whole = 0;
 
     (void)e;
     (void)cp;
@@ -1260,6 +1262,14 @@ void w2c_env_SDL_UploadToGPUTexture(struct w2c_env *e, u32 cp, u32 src, u32 dst,
         ppr = w;
     }
     row = ppr * bpp;
+    if (t->shadow == NULL && ppr == t->w && !(t->usage & SDL_GPU_TEXTUREUSAGE_COLOR_TARGET) && t->ncopies > 1) {
+        /* (a new texture's copies are zeroed, as this is; a target's pixels are the GPU's, so it has none) */
+        t->shadow = (u8 *)calloc((size_t)t->h, (size_t)row);
+    }
+    if (ppr != t->w && t->shadow != NULL) {
+        free(t->shadow);            /* (rows of another length: no whole picture to keep) */
+        t->shadow = NULL;
+    }
     if (x != 0 || w != t->w || y + h > t->h || off + row * h > tb->size) {
         SAY_ONCE("eidos360: GPU: an upload of part of a row (%u,%u %ux%u of %ux%u) is not done", (unsigned)x,
                  (unsigned)y, (unsigned)w, (unsigned)h, (unsigned)t->w, (unsigned)t->h);
@@ -1268,6 +1278,18 @@ void w2c_env_SDL_UploadToGPUTexture(struct w2c_env *e, u32 cp, u32 src, u32 dst,
     if ((y == 0 && h == t->h) || cycle) {
         /* the whole texture, or the old texels may go: a copy no draw reads */
         c = writable_copy(t->used, t->ncopies, t->cur);
+    } else if (t->shadow != NULL && !(serial_done(t->used[t->cur]) && t->used[t->cur] != g_serial)) {
+        /* Part of the rows, and a draw the GPU has not finished still reads the copy they belong in (the
+         * interface's canvas, each frame: the wait for it was 3 to 9 ms a frame on the console).  The other copy
+         * takes the whole picture from the CPU's own instead: a megabyte is about a millisecond. */
+        const Uint64 t0 = SDL_GetTicksNS();
+
+        memcpy(t->shadow + (size_t)y * row, host_ptr(tb->block + off, row * h), (size_t)row * h);
+        c = writable_copy(t->used, t->ncopies, t->cur);
+        xsdk_texture_upload_rows(&t->copy[c], 0, 0, t->h, t->shadow, row);
+        g_st.upload_ns += SDL_GetTicksNS() - t0;
+        g_st.upload_bytes += (uint64_t)row * t->h;
+        whole = 1;
     } else {
         /* part of the rows: the rest must stay, so the same copy, once free */
         c = t->cur;
@@ -1275,10 +1297,14 @@ void w2c_env_SDL_UploadToGPUTexture(struct w2c_env *e, u32 cp, u32 src, u32 dst,
         wait_serial(t->used[c]);
         g_why = W_OTHER;
     }
-    {
+    if (!whole) {
         const Uint64 t0 = SDL_GetTicksNS();
+        const u8 *from = (const u8 *)host_ptr(tb->block + off, row * h);
 
-        xsdk_texture_upload_rows(&t->copy[c], 0, y, h, host_ptr(tb->block + off, row * h), row);
+        if (t->shadow != NULL) {
+            memcpy(t->shadow + (size_t)y * row, from, (size_t)row * h);
+        }
+        xsdk_texture_upload_rows(&t->copy[c], 0, y, h, from, row);
         g_st.upload_ns += SDL_GetTicksNS() - t0;
         g_st.upload_bytes += (uint64_t)row * h;
     }

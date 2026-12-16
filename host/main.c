@@ -844,6 +844,7 @@ int main(int argc, char **argv)
     {
         int rc;
 
+        host_xsdk_fault_install();
         if (host_xsdk_video_open(NULL, NULL) != 0) {
             return 1;
         }

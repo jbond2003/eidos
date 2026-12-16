@@ -12,6 +12,8 @@ int host_xsdk_frame_size(uint32_t *w, uint32_t *h);
 void host_xsdk_frame_presented(void);
 /* xsdk_sdlgpu.c: its waits and work over the last `frames` frames, logged, then counted afresh */
 void host_xsdk_gpu_report(unsigned frames);
+/* A CPU fault writes its report to the log and ends the title (xsdk_fault.c). */
+void host_xsdk_fault_install(void);
 
 /* The game's renderer calls, drawn by the GPU (host/sdl.c hands them over).
  * A texture in a format the GPU path doesn't take gets NULL, and stays

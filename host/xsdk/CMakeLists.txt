@@ -46,6 +46,7 @@ add_executable(eidos360
     ${_root}/host/xsdk/xsdk_sdlgpu.c
     ${_root}/host/xsdk/pick_xsdk.c
     ${_root}/host/xsdk/xsdk_video.c
+    ${_root}/host/xsdk/xsdk_fault.c
     ${_root}/install/location.c
     ${_root}/sdk/plat_save.c
     ${_root}/sdk/plat_dir.c)

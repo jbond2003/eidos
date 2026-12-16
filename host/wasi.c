@@ -1086,7 +1086,20 @@ u32 w2c_wasi__snapshot__preview1_path_open(struct w2c_wasi__snapshot__preview1 *
     if (p == NULL) {
         return W_EBADF;
     }
-    isdir = native_stat(p, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR;
+    {
+        const int there = native_stat(p, &st) == 0;
+
+        isdir = there && (st.st_mode & S_IFMT) == S_IFDIR;
+#if defined(__XSDK__)
+        /* A file that is not there and is not to be made: no open at all.  xsdk writes a line to its log for each
+         * open that fails (about 0.3 ms on the caller's thread, and a log past 1 MB stalls its writer), and the game
+         * asks for its save and its mods' files many times a second on the menus. */
+        if (!there && !(oflags & 1u)) {
+            free(p);
+            return W_ENOENT;
+        }
+#endif
+    }
     if ((oflags & 2u) || (isdir && !(rights & 0x40u))) {     /* O_DIRECTORY, or a directory to read */
         if (!isdir) {
             free(p);
