@@ -11,9 +11,16 @@
  * which on a big-endian CPU is that byte order.
  *
  * The first picture's route; the GPU scaling of the DS screens comes later.
+ *
+ * Every 120 frames the log gets one "frame:" line of averages in ms: the
+ * whole frame (present to present), the game's part (from the last present's
+ * end to this one's start: the module's code and SDL's software drawing of
+ * the frame), SDL_RenderPresent, the conversion, the wait for a free front
+ * buffer and the upload into it.
  */
 
 #include <stdint.h>
+#include <stddef.h>
 #include <string.h>
 
 #include <SDL3/SDL.h>
@@ -30,6 +37,41 @@ enum { BUFFERS = 3, SWAP_INTERVAL = 1, BEGIN_TIMEOUT_MS = 5000, MAX_W = 1280, MA
 static int g_open;
 static uint32_t g_w, g_h;
 static uint32_t g_rows[MAX_W * MAX_H];   /* the converted frame: 3.5 MiB */
+
+enum { STAT_FRAMES = 120 };
+static struct {
+    uint64_t last_end, last_start;          /* the previous present's end and start */
+    uint64_t frame, game, sdl, convert, wait, upload;
+    unsigned n, reported;
+} g_st;
+
+static double ms(uint64_t ticks, unsigned n)
+{
+    return n != 0 ? (double)ticks * 1000.0 / (double)SDL_GetPerformanceFrequency() / (double)n : 0.0;
+}
+
+static void stats(uint64_t start, uint64_t sdl, uint64_t conv, uint64_t wait, uint64_t up, uint64_t end)
+{
+    if (g_st.last_end != 0) {
+        g_st.frame += start - g_st.last_start;
+        g_st.game += (start - sdl) - g_st.last_end;
+        g_st.sdl += sdl;
+        g_st.convert += conv;
+        g_st.wait += wait;
+        g_st.upload += up;
+        if (++g_st.n == STAT_FRAMES) {
+            xsdk_log_write("frame: %u frames: %.1f ms a frame (%.1f fps): game %.1f, SDL present %.1f, "
+                           "convert %.1f, wait for buffer %.1f, upload %.1f",
+                           g_st.n, ms(g_st.frame, g_st.n),
+                           g_st.frame != 0 ? (double)SDL_GetPerformanceFrequency() * g_st.n / (double)g_st.frame : 0.0,
+                           ms(g_st.game, g_st.n), ms(g_st.sdl, g_st.n), ms(g_st.convert, g_st.n),
+                           ms(g_st.wait, g_st.n), ms(g_st.upload, g_st.n));
+            memset(&g_st.frame, 0, sizeof g_st - offsetof(__typeof__(g_st), frame));
+        }
+    }
+    g_st.last_start = start;
+    g_st.last_end = end;
+}
 
 int host_xsdk_video_open(uint32_t *w, uint32_t *h)
 {
@@ -70,8 +112,9 @@ void host_xsdk_video_close(void)
 
 /* The window's pixels to the TV: the window's top left at the frame's,
  * black past its edges. */
-void host_xsdk_present_window(SDL_Window *window)
+void host_xsdk_present_window(SDL_Window *window, uint64_t sdl_ticks)
 {
+    uint64_t start = SDL_GetPerformanceCounter(), t1, t2, t3;
     SDL_Surface *s;
     uint32_t address;
     XsdkTexture frame;
@@ -94,7 +137,9 @@ void host_xsdk_present_window(SDL_Window *window)
             xsdk_log_write("eidos360: SDL_ConvertPixels failed: %s", SDL_GetError());
         }
     }
+    t1 = SDL_GetPerformanceCounter();
     st = xsdk_present_begin(&address, BEGIN_TIMEOUT_MS);
+    t2 = SDL_GetPerformanceCounter();
     if (!NT_SUCCESS(st)) {
         static int said;
 
@@ -109,4 +154,6 @@ void host_xsdk_present_window(SDL_Window *window)
         xsdk_texture_upload(&frame, 0, g_rows, g_w * 4u);
     }
     xsdk_present_end();
+    t3 = SDL_GetPerformanceCounter();
+    stats(start, sdl_ticks, t1 - start, t2 - t1, t3 - t2, t3);
 }

@@ -613,8 +613,12 @@ u32 w2c_env_SDL_RenderPresent(struct w2c_env *e, u32 r)
     bool ok;
 
     (void)e;
-    ok = SDL_RenderPresent(ren);
-    host_xsdk_present_window(SDL_GetRenderWindow(ren));
+    {
+        Uint64 t0 = SDL_GetPerformanceCounter();
+
+        ok = SDL_RenderPresent(ren);
+        host_xsdk_present_window(SDL_GetRenderWindow(ren), SDL_GetPerformanceCounter() - t0);
+    }
     return ok;
 }
 #else
