@@ -38,6 +38,10 @@
 #include "host.h"
 #include "wasm-rt.h"
 
+#if defined(__XSDK__)
+#include "xsdk/thread.h"
+#endif
+
 #define PAR_MAX_WORKERS 7
 #define PAR_QUEUE      256u
 #define PAR_STACK      (1u * 1024u * 1024u)        /* module stack per worker */
@@ -102,6 +106,20 @@ static int SDLCALL worker_main(void *arg)
      * prefers the performance cores for them, as for the main thread.  A
      * band's pixels do not depend on the core that draws them. */
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+#if defined(__XSDK__)
+    {
+        /* xsdk starts a thread on its creator's hardware thread (xsdk/thread.h), so every worker shared the main
+         * thread's and the bands ran one after another: worker i moves to hardware thread i + 1 (the console's
+         * six are 0 to 5, two to a core). */
+        uint32_t hw = (uint32_t)(w - g_w) + 1u;
+        NTSTATUS st = xsdk_thread_move(hw % 6u);
+
+        if (!NT_SUCCESS(st)) {
+            fprintf(stderr, "eidos360: worker %u stays on its creator's hardware thread (0x%08X)\n",
+                    (unsigned)(w - g_w), (unsigned)st);
+        }
+    }
 #endif
     for (;;) {
         Task t;
@@ -172,6 +190,10 @@ static void start(void)
         }
         g_nw++;
     }
+#if defined(__XSDK__)
+    fprintf(stderr, "eidos360: %d helper threads for the drawing; the game runs on hardware thread %u\n", g_nw,
+            (unsigned)xsdk_thread_hardware_thread());
+#endif
 }
 
 /*
