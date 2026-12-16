@@ -652,11 +652,7 @@ static char **mobile_args(int *argc)
     argv[n++] = "eidos";
     argv[n++] = "--no-window";
     argv[n++] = "--layout";
-#if defined(__XSDK__)
-    argv[n++] = "vertical";        /* the DS's two screens, one above the other */
-#else
-    argv[n++] = "one";
-#endif
+    argv[n++] = "one";             /* the one-screen widescreen layout, the 360's 16:9 frame too */
 #if defined(__XSDK__)
     /* the screens drawn at twice the DS's size (512x384): a 720p frame shows
      * each at 480x360, so more is lost on the way to the TV, and four times
@@ -674,6 +670,11 @@ static char **mobile_args(int *argc)
      * host/xsdk/xsdk_video.c shows.  A controller, no touch. */
     setenv("EIDOS_RENDERER", "gpu", 1);
     setenv("EIDOS_WINDOW_SIZE", "1280x720", 1);
+    /* the one-screen world's 3D at 960x540, stretched to the 720p frame: its
+     * three targets and depth fit the GPU's 10 MB of eDRAM in one go
+     * (1280x720 would take two bands, the scene sent twice).  env.txt's
+     * EIDOS_3D_ROWS changes it. */
+    setenv("EIDOS_3D_ROWS", "540", 1);
     setenv("EIDOS_CONSOLE", "Xbox 360", 1);
     setenv("EIDOS_ROM_FOLDER", "game:/", 1);
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");

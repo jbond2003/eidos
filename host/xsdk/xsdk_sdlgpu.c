@@ -157,7 +157,7 @@ static int said_once(const char *what)
 enum { COPIES = 3, SUBMITS = 8 };
 
 /* the shaders with a port, by how their uniforms are laid out */
-enum { PK_RAW, PK_ROW1_INT, PK_G3D, PK_WORLD };
+enum { PK_RAW, PK_ROW1_INT, PK_G3D, PK_WORLD, PK_EDGE, PK_FOG };
 
 typedef struct {
     const unsigned char *spirv;
@@ -194,6 +194,16 @@ static const ShaderDef k_defs[] = {
       { XSDK_USAGE_POSITION, XSDK_USAGE_TEXCOORD, XSDK_USAGE_COLOR }, { 0, 0, 0 }, "g3d vs" },
     { g3d_fs_spirv, sizeof g3d_fs_spirv, SDL_GPU_SHADERSTAGE_FRAGMENT, &g3d_frag, G3D_FRAG_PUSH,
       G3D_FRAG_PUSH_REGISTERS, -1, PK_G3D, { 0 }, { 0 }, "g3d" },
+    /* the post passes over the 3D frame: a triangle over the target, the
+     * frame's colour, ID and depth in slots 0 to 2 */
+    { edge_vs_spirv, sizeof edge_vs_spirv, SDL_GPU_SHADERSTAGE_VERTEX, &edge_vert, 0, 0, EDGE_VERT_VERTEX_BASE_0_0,
+      PK_RAW, { 0 }, { 0 }, "edge vs" },
+    { edge_fs_spirv, sizeof edge_fs_spirv, SDL_GPU_SHADERSTAGE_FRAGMENT, &edge_frag, EDGE_FRAG_PUSH,
+      EDGE_FRAG_PUSH_REGISTERS, -1, PK_EDGE, { 0 }, { 0 }, "edge" },
+    { fog_fs_spirv, sizeof fog_fs_spirv, SDL_GPU_SHADERSTAGE_FRAGMENT, &fog_frag, FOG_FRAG_PUSH,
+      FOG_FRAG_PUSH_REGISTERS, -1, PK_FOG, { 0 }, { 0 }, "fog" },
+    { depthclear_fs_spirv, sizeof depthclear_fs_spirv, SDL_GPU_SHADERSTAGE_FRAGMENT, &depthclear_frag,
+      DEPTHCLEAR_FRAG_PUSH, DEPTHCLEAR_FRAG_PUSH_REGISTERS, -1, PK_RAW, { 0 }, { 0 }, "depthclear" },
 };
 #define NDEFS ((int)(sizeof k_defs / sizeof k_defs[0]))
 
@@ -1777,6 +1787,16 @@ static void pack_uniforms(const ShaderDef *d, const u8 *u, u32 n, float *out, XT
         out[25] = slots[1] != NULL ? (float)slots[1]->h : 192.f;
         out[26] = slots[5] != NULL ? (float)slots[5]->w : 256.f;
         out[27] = slots[5] != NULL ? (float)slots[5]->h : 192.f;
+        break;
+    case PK_EDGE:
+    case PK_FOG:
+        /* edge: p0 (ints), p1, edge[8]; fog: fogc, p0, clearc, table[32]
+         * (floats); then the frame's size, which the HLSL asked of slot 0 */
+        for (i = 0; i < (regs - 1u) * 4u; i++) {
+            out[i] = d->pack == PK_EDGE && i < 4u ? ui(u, n, i) : uf(u, n, i);
+        }
+        out[(regs - 1u) * 4u] = slot0 != NULL ? (float)slot0->w : 256.f;
+        out[(regs - 1u) * 4u + 1u] = slot0 != NULL ? (float)slot0->h : 192.f;
         break;
     default:
         for (i = 0; i < regs * 4u; i++) {
