@@ -601,6 +601,7 @@ set(BW_SDK_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/sdk/palanm_fade.c  # a fade over a screen's type rows covers the added types' row
     ${CMAKE_CURRENT_SOURCE_DIR}/sdk/mod_table.c     # a mod's own data tables (`table` lines)
     ${CMAKE_CURRENT_SOURCE_DIR}/sdk/mod_hooks.c     # on/off switch for port-side code hooks (docs/hooks.md)
+    ${CMAKE_CURRENT_SOURCE_DIR}/sdk/online.c        # the switch that closes the online services (EIDOS_ONLINE)
     ${CMAKE_CURRENT_SOURCE_DIR}/sdk/mod_slot.c      # the mod seam's slot registry (docs/mod-interface.md)
     ${CMAKE_CURRENT_SOURCE_DIR}/sdk/mod_event.c     # the event dispatch: bindings, handlers, the scope stack
     ${CMAKE_CURRENT_SOURCE_DIR}/sdk/mod_context.c   # the contexts the payloads read (docs/mod-payloads.md)
@@ -1112,6 +1113,14 @@ else()
 endif()
 set(EIDOS_MBEDTLS_ROOT "${_eidos_mbedtls_home}/mbedtls-3.6.7" CACHE PATH
     "Mbed TLS 3.6.7 source folder (tools/fetch_mbedtls.py)")
+# EIDOS_ONLINE=OFF: no online play (the Xbox 360). The Wi-Fi Connection
+# screens and the title menu's online rows are closed (sdk/online.c) and
+# their overlays are left out of EIDOS_OVERLAYS=ALL.
+option(EIDOS_ONLINE "Online play: Wi-Fi Connection screens, the relay" ON)
+if(NOT EIDOS_ONLINE)
+    set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/sdk/online.c APPEND PROPERTY
+        COMPILE_DEFINITIONS EIDOS_NO_ONLINE=1)
+endif()
 option(EIDOS_TLS "Build TLS for the relay when Mbed TLS is present" ON)
 if(EIDOS_TLS AND EXISTS "${EIDOS_MBEDTLS_ROOT}/library/ssl_tls.c")
     set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
@@ -3481,6 +3490,14 @@ option(EIDOS_OVERLAYS_ARM9_STUBS
 set(_eidos_ovls "${EIDOS_OVERLAYS}")
 if(_eidos_ovls STREQUAL "" AND EIDOS_BOOT)
     set(_eidos_ovls TITLE)
+endif()
+# Without online play (EIDOS_ONLINE=OFF) the overlays only the closed
+# screens reach are left out (sdk/online.c): GTS 135, GTS Negotiations
+# 120, the Wi-Fi Club 99, 127 and 134, Random Matchup and the Battle
+# Competition 199, the Wi-Fi Battle Subway 116 and 129, the Wi-Fi
+# settings 16, Mystery Gift 121.
+if(NOT EIDOS_ONLINE AND _eidos_ovls STREQUAL "ALL")
+    set(_eidos_ovls "ALL;-135;-120;-99;-127;-134;-199;-116;-129;-16;-121")
 endif()
 set(EIDOS_OVERLAY_SEEDS)
 set(EIDOS_OVERLAY_SHIMS)

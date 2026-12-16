@@ -1629,17 +1629,26 @@ class Link:
         elif text.upper() in ("TITLE", ""):
             ids = list(TITLE_SET)
         else:
+            # ids, TITLE and ALL add; -id leaves an overlay out ("ALL;-135")
             ids = []
+            minus = []
             for part in re.split(r"[;, ]+", text):
                 if not part:
                     continue
                 if part.upper() == "TITLE":
                     ids += TITLE_SET          # the title path plus more ids
                     continue
-                m = re.match(r"^(?:ov)?0*(\d+)$", part, re.I)
+                if part.upper() == "ALL":
+                    ids += sorted(self.al.ov_sources)
+                    continue
+                m = re.match(r"^(-?)(?:ov)?0*(\d+)$", part, re.I)
                 if not m:
                     raise SystemExit("ovlink.py: bad overlay id %r" % part)
-                ids.append(int(m.group(1)))
+                (minus if m.group(1) else ids).append(int(m.group(2)))
+            for oid in minus:
+                if oid not in self.al.overlays:
+                    raise SystemExit("ovlink.py: no overlay %d in layout.json" % oid)
+            ids = [oid for oid in ids if oid not in minus]
         for oid in ids:
             if oid not in self.al.overlays:
                 raise SystemExit("ovlink.py: no overlay %d in layout.json" % oid)

@@ -41,6 +41,10 @@ extern int eidos_sui_row_count(void);
 extern void bw_slots_settle(void);
 typedef unsigned char u8;
 
+/* sdk/online.c: no online play (the Xbox 360's build) hides MYSTERY GIFT
+ * (kind 2), BATTLE COMPETITION (3), GAME SYNC SETTINGS (4) and the port's
+ * MULTIPLAYER (6 with the hook): their overlays are not compiled there */
+extern int bw_online_closed(void);
 extern int SAVE_CONTROL_HasFlashSave(void *);
 extern u8 MISC_GetSlotState(void *, unsigned);
 
@@ -48,6 +52,7 @@ void STARTMENU_BuildRowList(char *p)
 {
     unsigned i = 0;
     int hook = bw_mod_title_settings_on();
+    int offline = bw_online_closed();
     if (hook && bw_mod_title_in_settings()) {
         int n = eidos_sui_row_count();
         if (n > 7)
@@ -68,18 +73,20 @@ void STARTMENU_BuildRowList(char *p)
     }
     (p + i)[0x120] = 1;
     i++;
-    if (hook) {
+    if (hook && !offline) {
         /* MULTIPLAYER (kind 6, the game's Mic Test) comes third */
         (p + i)[0x120] = 6;
         i++;
     }
-    (p + i)[0x120] = 2;
-    i++;
-    if (MISC_GetSlotState(*(void **)(p + 8), 1)) {
+    if (!offline) {
+        (p + i)[0x120] = 2;
+        i++;
+    }
+    if (!offline && MISC_GetSlotState(*(void **)(p + 8), 1)) {
         (p + i)[0x120] = 3;
         i++;
     }
-    if (MISC_GetSlotState(*(void **)(p + 8), 2)) {
+    if (!offline && MISC_GetSlotState(*(void **)(p + 8), 2)) {
         (p + i)[0x120] = 4;
         i++;
     }

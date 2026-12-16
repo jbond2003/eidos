@@ -2408,11 +2408,24 @@ static void debug_script(void)
  *   "pms N"       the easy chat input in mode N (0 one word, 1 two words,
  *                 2 a sentence), as the field's interview scripts start it
  *                 (Black)
+ *   "wifi KIND"   a Wi-Fi Connection counter's event, as its script command
+ *                 starts it (GAME_EVENT_CreateOverlayEvent): gts (ov004),
+ *                 gtsnego (ov001), wificlub (ov006), wifimatch (ov002),
+ *                 subwaywifi (ov007), gsync (ov000); to check the counters
+ *                 a build without online play closes (sdk/online.c)
  *   "ltrade"      the Union Room's link trade with no partner (its own
  *                 offline path: the game takes the first offer as the
  *                 partner's), for the trade screen's tests
  * The save these run on is a test copy: the game clear saves. */
 extern void *ov010_EVENT_GAMECLEAR_Create(void *gsys, u32 mode) __attribute__((weak));
+extern void *GAME_EVENT_CreateOverlayEvent(void *gsys, u32 overlayId, void *(*creator)(void *, void *), void *arg)
+    __attribute__((weak));
+extern void *ov004_EVENT_WORLDTRADE_Entry(void *gsys, void *request) __attribute__((weak));
+extern void *ov001_EVENT_GTSNEGO_Entry(void *gsys, void *arg) __attribute__((weak));
+extern void *ov006_EVENT_WIFICLUB_Entry(void *gsys, void *request) __attribute__((weak));
+extern void *ov002_EVENT_WIFIBATTLEMATCH_Entry(void *gsys, void *request) __attribute__((weak));
+extern void *ov007_EVENT_BSUBWAY_COMM_Start(void *gsys, void *arg) __attribute__((weak));
+extern void *ov000_EVENT_GSYNC_Entry(void *gsys, void *unused) __attribute__((weak));
 extern void *ov010_EVENT_POKE_STATUS_CreatePokeSelectEvent(void *gsys, u16 *retDecided, u16 *retSlot)
     __attribute__((weak));
 extern void *ov021_SCRCMD_CreateSubProcEvent(void *gsys, u32 procId, u16 *result) __attribute__((weak));
@@ -2636,6 +2649,43 @@ static void debug_open(void)
             ZONEDATA_SetEventFlag(GAME_DATA_GetEventWork(gd), 0x966);
         }
         ev = ov020_EVENT_MAPCHANGE_CreateFixedZoneEvent(gs, fm);
+    } else if (strncmp(what, "wifi ", 5) == 0 && GAME_EVENT_CreateOverlayEvent != NULL) {
+        /* a Wi-Fi Connection counter's event, as the script command starts
+         * it: the overlay's entry with the script's request (the field map
+         * and the request's words; the Battle Subway's: a value and where
+         * the result goes) */
+        static void *request[4];
+        static struct {
+            int value;
+            void *result;
+        } subway;
+        static u32 subway_result;
+        const char *k = what + 5;
+        void *(*entry)(void *, void *) = NULL;
+        u32 ovl = 0;
+        void *arg = request;
+
+        memset(request, 0, sizeof request);
+        request[0] = fm;
+        if (strcmp(k, "gts") == 0) {
+            entry = ov004_EVENT_WORLDTRADE_Entry, ovl = 4;
+        } else if (strcmp(k, "gtsnego") == 0) {
+            entry = ov001_EVENT_GTSNEGO_Entry, ovl = 1, arg = NULL;
+        } else if (strcmp(k, "wificlub") == 0) {
+            entry = ov006_EVENT_WIFICLUB_Entry, ovl = 6;
+        } else if (strcmp(k, "wifimatch") == 0) {
+            entry = ov002_EVENT_WIFIBATTLEMATCH_Entry, ovl = 2;
+        } else if (strcmp(k, "subwaywifi") == 0) {
+            subway_result = 0xFFFFu;
+            subway.value = 0;
+            subway.result = &subway_result;
+            entry = ov007_EVENT_BSUBWAY_COMM_Start, ovl = 7, arg = &subway;
+        } else if (strcmp(k, "gsync") == 0) {
+            entry = ov000_EVENT_GSYNC_Entry, ovl = 0, arg = NULL;
+        }
+        if (entry != NULL) {
+            ev = GAME_EVENT_CreateOverlayEvent(gs, ovl, entry, arg);
+        }
     } else if (strcmp(what, "ltrade") == 0 && FIELD_STATUS_CreateSubProcCallbackEvent != NULL
                && GFL_HEAP_Alloc != NULL
                && POKEPARTY_Create != NULL) {
