@@ -119,6 +119,7 @@ static void stats(uint64_t start, uint64_t wait, uint64_t draw)
                            g_st.frame != 0 ? (double)SDL_GetPerformanceFrequency() * g_st.n / (double)g_st.frame : 0.0,
                            ms(g_st.game, g_st.n), ms(g_st.upload, g_st.n), ms(g_st.wait, g_st.n),
                            ms(g_st.draw, g_st.n));
+            host_xsdk_gpu_report(g_st.n);
             memset(&g_st.frame, 0, sizeof g_st - offsetof(__typeof__(g_st), frame));
         }
     }

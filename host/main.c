@@ -657,6 +657,14 @@ static char **mobile_args(int *argc)
 #else
     argv[n++] = "one";
 #endif
+#if defined(__XSDK__)
+    /* the screens drawn at twice the DS's size (512x384): a 720p frame shows
+     * each at 480x360, so more is lost on the way to the TV, and four times
+     * the size cost the GPU passes past eDRAM and the CPU 3 MB uploads a
+     * screen (auto picked 4x).  args.txt's "--resolution" then "4" overrides. */
+    argv[n++] = "--resolution";
+    argv[n++] = "2";
+#endif
     argv[n++] = "--window";
     argv[n++] = "--standalone";    /* no launcher here: the game's own mod manager */
 #if defined(__XSDK__)

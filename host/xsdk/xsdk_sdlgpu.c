@@ -298,6 +298,54 @@ static u32 g_vu_n, g_fu_n;
 /* Submits and fences                                                  */
 /* ------------------------------------------------------------------ */
 
+/* What the CPU waited on the GPU for, and what it asked of it, a report a
+ * few seconds (host_xsdk_gpu_report, from xsdk_video.c's frame line). */
+enum { W_READ, W_UPLOAD, W_RING, W_FENCE, W_OTHER, W_KINDS };
+static struct {
+    uint64_t wait_ns[W_KINDS];
+    u32 waits[W_KINDS];
+    uint64_t upload_ns, upload_bytes;
+    u32 draws, passes, banded, submits;
+} g_st;
+static int g_why = W_OTHER;
+
+static void gwait(uint32_t fence)
+{
+    if (xsdk_gpu_fence_done(fence)) {
+        return;
+    }
+    {
+        const Uint64 t0 = SDL_GetTicksNS();
+
+        xsdk_gpu_wait(fence, 1000);
+        g_st.wait_ns[g_why] += SDL_GetTicksNS() - t0;
+        g_st.waits[g_why]++;
+    }
+}
+
+void host_xsdk_gpu_report(unsigned frames)
+{
+    static const char *const names[W_KINDS] = { "read back", "upload", "ring", "fences", "other" };
+    char line[400];
+    int at = 0, i;
+
+    if (frames == 0 || (g_st.passes == 0 && g_st.submits == 0)) {
+        return;
+    }
+    at += snprintf(line + at, sizeof line - (size_t)at, "gpu: a frame: waits");
+    for (i = 0; i < W_KINDS; i++) {
+        at += snprintf(line + at, sizeof line - (size_t)at, " %s %.2f ms (%.1f)", names[i],
+                       (double)g_st.wait_ns[i] / 1e6 / frames, (double)g_st.waits[i] / frames);
+    }
+    snprintf(line + at, sizeof line - (size_t)at,
+             "; uploads %.2f ms %.0f KB; draws %.0f, passes %.1f (in bands %.1f), submits %.1f",
+             (double)g_st.upload_ns / 1e6 / frames, (double)g_st.upload_bytes / 1024.0 / frames,
+             (double)g_st.draws / frames, (double)g_st.passes / frames, (double)g_st.banded / frames,
+             (double)g_st.submits / frames);
+    xsdk_log_write("%s", line);
+    memset(&g_st, 0, sizeof g_st);
+}
+
 /* Waits till the GPU is past submit serial s (now if it isn't submitted). */
 static void wait_serial(u32 s)
 {
@@ -308,7 +356,7 @@ static void wait_serial(u32 s)
     }
     if (s >= g_serial) {
         /* not submitted: everything queued so far */
-        xsdk_gpu_wait(xsdk_gpu_fence(), 1000);
+        gwait(xsdk_gpu_fence());
         return;
     }
     if (g_serial - s > SUBMITS - 1) {
@@ -316,7 +364,7 @@ static void wait_serial(u32 s)
     }
     slot = s % SUBMITS;
     if (g_fence_serial[slot] == s) {
-        xsdk_gpu_wait(g_fence_of[slot], 1000);
+        gwait(g_fence_of[slot]);
     }
 }
 
@@ -343,8 +391,13 @@ static u32 submit(void)
 
     /* the slot's old submit must be finished before it is forgotten */
     if (g_fence_serial[slot] != 0) {
-        xsdk_gpu_wait(g_fence_of[slot], 1000);
+        const int why = g_why;
+
+        g_why = W_RING;
+        gwait(g_fence_of[slot]);
+        g_why = why;
     }
+    g_st.submits++;
     g_fence_of[slot] = xsdk_gpu_fence();
     g_fence_serial[slot] = s;
     g_serial++;
@@ -386,6 +439,10 @@ static int ready(void)
     if (!host_xsdk_frame_size(&g_frame_w, &g_frame_h)) {
         return -1;
     }
+    /* a wait looks at its fence every 5 us for 2 ms before it sleeps: a
+     * 1 ms sleep takes about 2 ms on the console (xsdk docs/HARDWARE.md,
+     * "Sleeps, write speeds"), and the frame waits on the GPU a few times */
+    xsdk_gpu_set_wait_spin(2000);
     s.mag_filter = s.min_filter = XSDK_FILTER_POINT;
     xsdk_texture_sampler_state(&g_point, &s);
     s.mag_filter = s.min_filter = XSDK_FILTER_LINEAR;
@@ -533,7 +590,9 @@ u32 w2c_env_SDL_WaitForGPUIdle(struct w2c_env *e, u32 dev)
 {
     (void)e;
     (void)dev;
-    xsdk_gpu_wait(xsdk_gpu_fence(), 1000);
+    g_why = W_FENCE;
+    gwait(xsdk_gpu_fence());
+    g_why = W_OTHER;
     return 1;
 }
 
@@ -922,7 +981,9 @@ u32 w2c_env_SDL_MapGPUTransferBuffer(struct w2c_env *e, u32 dev, u32 tb, u32 cyc
         u32 bpp = x->copy[0].format == XSDK_FORMAT_R8 ? 1u : 4u;
         u32 row = t->dl_row_px * bpp;
 
+        g_why = W_READ;
         wait_serial(t->dl_serial);
+        g_why = W_OTHER;
         if (t->dl_x == 0 && t->dl_w == x->w && t->dl_offset + row * t->dl_h <= t->size) {
             xsdk_texture_download_rows(&x->copy[t->dl_copy], 0, t->dl_y, t->dl_h,
                                        host_ptr(t->block + t->dl_offset, row * t->dl_h), row);
@@ -1103,7 +1164,9 @@ u32 w2c_env_SDL_WaitForGPUFences(struct w2c_env *e, u32 dev, u32 all, u32 fences
         XFence *f = (XFence *)H(host_ld32(fences + 4u * i));
 
         if (f != NULL) {
+            g_why = W_FENCE;
             wait_serial(f->serial);
+            g_why = W_OTHER;
         }
     }
     return 1;
@@ -1152,7 +1215,9 @@ static int writable_copy(u32 *used, int n, int cur)
     {
         int c = (cur + 1) % n;
 
+        g_why = W_UPLOAD;
         wait_serial(used[c]);
+        g_why = W_OTHER;
         return c;
     }
 }
@@ -1188,9 +1253,17 @@ void w2c_env_SDL_UploadToGPUTexture(struct w2c_env *e, u32 cp, u32 src, u32 dst,
     } else {
         /* part of the rows: the rest must stay, so the same copy, once free */
         c = t->cur;
+        g_why = W_UPLOAD;
         wait_serial(t->used[c]);
+        g_why = W_OTHER;
     }
-    xsdk_texture_upload_rows(&t->copy[c], 0, y, h, host_ptr(tb->block + off, row * h), row);
+    {
+        const Uint64 t0 = SDL_GetTicksNS();
+
+        xsdk_texture_upload_rows(&t->copy[c], 0, y, h, host_ptr(tb->block + off, row * h), row);
+        g_st.upload_ns += SDL_GetTicksNS() - t0;
+        g_st.upload_bytes += (uint64_t)row * h;
+    }
     xsdk_gpu_invalidate(t->copy[c].address, t->copy[c].size_bytes);
     t->cur = c;
     if (g_edram.tex == t) {
@@ -1246,8 +1319,11 @@ void w2c_env_SDL_UploadToGPUBuffer(struct w2c_env *e, u32 cp, u32 src, u32 dst, 
         c = writable_copy(b->used, COPIES, b->cur);
     } else {
         c = b->cur;
+        g_why = W_UPLOAD;
         wait_serial(b->used[c]);
+        g_why = W_OTHER;
     }
+    g_st.upload_bytes += size;
     /* every word into the console's byte order: the vertices are floats and
      * byte quads, the indices 32-bit */
     s = (const u8 *)host_ptr(tb->block + off, size);
@@ -1387,7 +1463,10 @@ static u32 begin_tiled(u32 targets, u32 n, const XsdkColorTarget *ct, int has_de
             return OBJ(&g_p);
         }
     }
+    g_why = W_RING;
     wait_serial(g_tcb_used[g_tcb_next]);
+    g_why = W_OTHER;
+    g_st.banded++;
     g_tcb_used[g_tcb_next] = g_serial;
     g_tcb_next ^= 1;
     xsdk_gpu_set_depth_clear(cdepth, cstencil);
@@ -1423,6 +1502,8 @@ u32 w2c_env_SDL_BeginGPURenderPass(struct w2c_env *e, u32 cmd, u32 targets, u32 
     u8 cstencil = 0;
 
     (void)e;
+    g_st.passes++;
+    g_p.shaders_set = 0;
     (void)cmd;
     memset(&g_p, 0, offsetof(__typeof__(g_p), blendc));
     memset(clear, 0, sizeof clear);
@@ -1715,10 +1796,13 @@ static int prepare(u32 first_vertex)
     if (!g_p.ok || p == NULL || !p->ok) {
         return -1;
     }
-    xsdk_gpu_set_shaders(&p->vs, &p->ps);
-    xsdk_built_shader_set_literals(p->vdef->built);
-    xsdk_built_shader_set_literals(p->fdef->built);
-    g_p.shaders_set = 1;
+    if (!g_p.shaders_set) {
+        /* (again after a pipeline change, a pass's start or a resolve) */
+        xsdk_gpu_set_shaders(&p->vs, &p->ps);
+        xsdk_built_shader_set_literals(p->vdef->built);
+        xsdk_built_shader_set_literals(p->fdef->built);
+        g_p.shaders_set = 1;
+    }
     if (p->vdef->push_regs > 0) {
         pack_uniforms(p->vdef, g_vu, g_vu_n, c, NULL);
         xsdk_gpu_set_vertex_constants((u32)p->vdef->push, c, (u32)p->vdef->push_regs);
@@ -1731,6 +1815,18 @@ static int prepare(u32 first_vertex)
     }
     if (p->fdef->push_regs > 0) {
         pack_uniforms(p->fdef, g_fu, g_fu_n, c, g_p.tex);
+        if (p->fdef->built == &present_frag) {
+            /* a screen picture's size and the size it is shown at: a picture
+             * shown smaller than it is drawn loses rows (logged at a change) */
+            static float last[4];
+            static int said;
+
+            if (said < 12 && memcmp(last, c, sizeof last) != 0) {
+                memcpy(last, c, sizeof last);
+                said++;
+                xsdk_log_write("eidos360: GPU: a %.0fx%.0f picture shown at %.0fx%.0f", c[0], c[1], c[2], c[3]);
+            }
+        }
         xsdk_gpu_set_pixel_constants((u32)p->fdef->push, c, (u32)p->fdef->push_regs);
     }
     xsdk_gpu_set_blends(p->blend, p->ntargets < g_p.n ? p->ntargets : g_p.n);
@@ -1782,6 +1878,7 @@ void w2c_env_SDL_DrawGPUPrimitives(struct w2c_env *e, u32 pass, u32 nv, u32 ni, 
         b->used[b->cur] = g_serial;
     }
     xsdk_gpu_draw(p->prim, nv);
+    g_st.draws++;
 }
 
 void w2c_env_SDL_DrawGPUIndexedPrimitives(struct w2c_env *e, u32 pass, u32 n, u32 ni, u32 fi, u32 vo, u32 finst)
@@ -1805,6 +1902,7 @@ void w2c_env_SDL_DrawGPUIndexedPrimitives(struct w2c_env *e, u32 pass, u32 n, u3
     b->used[b->cur] = g_serial;
     ib->used[ib->cur] = g_serial;
     xsdk_gpu_draw_indexed(p->prim, ib->addr[ib->cur] + g_p.ib_offset + fi * 4u, n, true);
+    g_st.draws++;
 }
 
 void w2c_env_SDL_SetGPUStencilReference(struct w2c_env *e, u32 pass, u32 ref)
