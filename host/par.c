@@ -110,9 +110,10 @@ static int SDLCALL worker_main(void *arg)
 #if defined(__XSDK__)
     {
         /* xsdk starts a thread on its creator's hardware thread (xsdk/thread.h), so every worker shared the main
-         * thread's and the bands ran one after another: worker i moves to hardware thread i + 1 (the console's
-         * six are 0 to 5, two to a core). */
-        uint32_t hw = (uint32_t)(w - g_w) + 1u;
+         * thread's and the bands ran one after another: worker i moves to hardware thread i + 2 (the console's
+         * six are 0 to 5, two to a core).  0 is the game's; 1, the other half of its core, has SDL's sound
+         * thread and the job thread (host/main.c), so the game's core is not shared with a band. */
+        uint32_t hw = (uint32_t)(w - g_w) + 2u;
         NTSTATUS st = xsdk_thread_move(hw % 6u);
 
         if (!NT_SUCCESS(st)) {
@@ -171,6 +172,10 @@ static void start(void)
     int cpus = SDL_GetNumLogicalCPUCores();
     int n = cpus > 1 ? cpus - 1 : 0, i;
 
+#if defined(__XSDK__)
+    n = 4;                          /* hardware threads 2 to 5 (worker_main) */
+#endif
+
     if (getenv("EIDOS_PAR_WORKERS") != NULL) {
         n = atoi(getenv("EIDOS_PAR_WORKERS"));
     }
@@ -216,6 +221,9 @@ static int SDLCALL job_main(void *arg)
 
     SDL_SetTLS(&g_self, w, NULL);
     wasm_rt_init_thread();
+#if defined(__XSDK__)
+    (void)xsdk_thread_move(1u);     /* beside SDL's sound thread, off the game's (worker_main) */
+#endif
 #if !defined(__SWITCH__)            /* (its SDL3-on-SDL2 layer has no such call: host/switch/sdl3_on_sdl2.c) */
     SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_LOW);
 #endif

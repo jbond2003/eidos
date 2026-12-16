@@ -47,18 +47,52 @@ void host_indirect_mismatch(const char *caller, void *target);
 #endif"""
 
 
+# A host whose module memory never moves or grows after start-up (host/main.c
+# grows it to its budget before anything points into it) and that has no mmap
+# (the Xbox 360: WASM_RT_USE_MMAP=0) builds with -DHOST_FIXED_MEMORY: each
+# function then keeps the memory's base and size in locals, as wasm2c does
+# with mmap, where it otherwise loads both from the instance again after
+# every store.  -DHOST_FIXED_MEMORY_UNCHECKED also leaves out the bounds
+# compare of each access: an access outside the memory is then not trapped.
+OLD_LOCAL = """#if WASM_RT_USE_LOCAL_MEMORY_BASE_SIZE && WASM_RT_USE_MMAP && \\
+    IS_SINGLE_UNSHARED_DEFAULT32_MEMORY"""
+NEW_LOCAL = """#if WASM_RT_USE_LOCAL_MEMORY_BASE_SIZE &&                       \\
+    (WASM_RT_USE_MMAP || defined(HOST_FIXED_MEMORY)) &&         \\
+    IS_SINGLE_UNSHARED_DEFAULT32_MEMORY /* tools/wasm2c_patch.py */"""
+OLD_CHECK = """#if WASM_RT_USE_LOCAL_MEMORY_BASE_SIZE_FOR_THIS_MODULE
+#define MEMCHECK_DEFAULT32(mem, local_memory_size, a, t)     \\
+  WASM_RT_CHECK_BASE(mem);                                   \\
+  if (UNLIKELY(a + (uint64_t)sizeof(t) > local_memory_size)) \\
+    TRAP(OOB);"""
+NEW_CHECK = """#if WASM_RT_USE_LOCAL_MEMORY_BASE_SIZE_FOR_THIS_MODULE && \\
+    defined(HOST_FIXED_MEMORY_UNCHECKED) /* tools/wasm2c_patch.py */
+#define MEMCHECK_DEFAULT32(mem, local_memory_size, a, t) WASM_RT_CHECK_BASE(mem);
+#elif WASM_RT_USE_LOCAL_MEMORY_BASE_SIZE_FOR_THIS_MODULE
+#define MEMCHECK_DEFAULT32(mem, local_memory_size, a, t)     \\
+  WASM_RT_CHECK_BASE(mem);                                   \\
+  if (UNLIKELY(a + (uint64_t)sizeof(t) > local_memory_size)) \\
+    TRAP(OOB);"""
+
+
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
     path = sys.argv[1]
     text = open(path, encoding="utf-8").read()
-    if NEW in text:
-        return 0
-    if OLD not in text:
-        sys.exit("wasm2c_patch: no CALL_INDIRECT definition of the expected "
-                 "shape in %s (a new wasm2c?)" % path)
+    if NEW not in text:
+        if OLD not in text:
+            sys.exit("wasm2c_patch: no CALL_INDIRECT definition of the expected "
+                     "shape in %s (a new wasm2c?)" % path)
+        text = text.replace(OLD, NEW, 1)
+    for old, new in ((OLD_LOCAL, NEW_LOCAL), (OLD_CHECK, NEW_CHECK)):
+        if new in text:
+            continue
+        if old not in text:
+            sys.exit("wasm2c_patch: wasm2c's memory macros are not of the expected "
+                     "shape in %s (a new wasm2c?)" % path)
+        text = text.replace(old, new, 1)
     with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text.replace(OLD, NEW, 1))
+        f.write(text)
     return 0
 
 

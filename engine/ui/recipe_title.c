@@ -774,9 +774,10 @@ extern int  bw_slots_current_hidden(void) TT_WEAK;
 /*
  * The saves' label ("< 1/3 >") and their count.  Each answer lists the saves'
  * folder and opens every save's file, and the menu asks several times a
- * frame: so they are asked when the save shown changes, in the half second
- * after a button press (what changes a save is done by the player), and else
- * three times a second.
+ * frame: so they are asked when the save shown changes, ten times a second
+ * in the half second after a button press (what changes a save is done by
+ * the player; each frame was a folder listing and a file opened per save a
+ * frame, slow on a console's disk), and else three times a second.
  */
 static struct {
     int ok, slot, hidden, count;
@@ -794,7 +795,7 @@ static void slots_look(void)
         g_slots.pressed = now;
     }
     if (g_slots.ok && g_slots.slot == slot && g_slots.hidden == hid && now - g_slots.asked < 20u
-        && (g_slots.asked == now || now - g_slots.pressed > 30u)) {
+        && (g_slots.asked == now || now - g_slots.pressed > 30u || now - g_slots.asked < 6u)) {
         return;
     }
     g_slots.ok = 1;

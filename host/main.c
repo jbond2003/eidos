@@ -654,12 +654,13 @@ static char **mobile_args(int *argc)
     argv[n++] = "--layout";
     argv[n++] = "one";             /* the one-screen widescreen layout, the 360's 16:9 frame too */
 #if defined(__XSDK__)
-    /* the screens drawn at twice the DS's size (512x384): a 720p frame shows
-     * each at 480x360, so more is lost on the way to the TV, and four times
-     * the size cost the GPU passes past eDRAM and the CPU 3 MB uploads a
-     * screen (auto picked 4x).  args.txt's "--resolution" then "4" overrides. */
+    /* the 2D screens composed at the DS's own size: the one-screen layout
+     * shows them from 256x192 pictures whatever this is (its 3D is the
+     * world's, drawn at the window's shape), so a larger compose is CPU
+     * time the picture never shows (5 to 6 ms a frame at 2x on the
+     * console).  args.txt's "--resolution" then a number overrides. */
     argv[n++] = "--resolution";
-    argv[n++] = "2";
+    argv[n++] = "1";
 #endif
     argv[n++] = "--window";
     argv[n++] = "--standalone";    /* no launcher here: the game's own mod manager */
@@ -675,9 +676,18 @@ static char **mobile_args(int *argc)
      * (1280x720 would take two bands, the scene sent twice).  env.txt's
      * EIDOS_3D_ROWS changes it. */
     setenv("EIDOS_3D_ROWS", "540", 1);
+    /* no 3D anti-aliasing by a double-size target (plat_sdlgpu3d.c
+     * sg3d_render, as the phone hosts): 1920x1080 in three targets was four
+     * eDRAM bands and about 60 ms a frame on the console */
+    setenv("EIDOS_GL_ES", "1", 1);
     setenv("EIDOS_CONSOLE", "Xbox 360", 1);
     setenv("EIDOS_ROM_FOLDER", "game:/", 1);
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
+    /* SDL's sound thread on hardware thread 1 (with the battle map's job
+     * thread, host/par.c): xsdk starts a thread on its creator's, and at
+     * TIME_CRITICAL it took turns with the game's own thread on 0.  The
+     * drawing helpers have 2 to 5. */
+    SDL_SetHint(SDL_HINT_AUDIO_XSDK_HARDWARE_THREAD, "1");
 #else
     /* A phone draws with OpenGL ES and is played by touch: the hints show the DS's own button
      * letters (a connected pad still shows its own).  Android's curved
@@ -901,6 +911,11 @@ static int host_run(int argc, char **argv)
         }
 #endif
     }
+#elif defined(HOST_FIXED_MEMORY)
+    /* The game's code keeps the memory's address in each function
+     * (tools/wasm2c_patch.py), so the memory must never move: a grow by
+     * realloc would.  It stays at the size the module is linked with. */
+    g_game.w2c_memory.max_pages = g_game.w2c_memory.pages;
 #endif
     /* a trap ends the program in host_trap (host/CMakeLists.txt) */
     w2c_game_0x5Fstart(&g_game);

@@ -30,11 +30,16 @@ game compiled to wasm32, translated to C by wasm2c, linked with the host.
   ROM (`host/xsdk/pick_xsdk.c`: the first `.nds` there), `extract/`,
   `profiles/`, `args.txt` and `env.txt`. stderr is xsdk's log beside the
   `.xex`.
-- **Layout:** the DS's two screens, one above the other (`--layout vertical`).
-- **Memory:** the module's 256 MiB, never grown (wasm2c's runtime with
-  explicit bounds checks and no mmap grows by realloc, which would need the
-  old and the new block at once). Fibers and compositor workers get 4 MiB
-  native stacks.
+- **Layout:** the one-screen 16:9 layout (`--layout one`), its world 3D at
+  960x540 (`EIDOS_3D_ROWS`) with no double-size anti-aliasing target
+  (`EIDOS_GL_ES`), the 2D composed at 1x (`--resolution 1`).
+- **Memory:** the module's 256 MiB, never grown: the game's code keeps the
+  memory's address in each function and checks no access one by one
+  (`HOST_FIXED_MEMORY`, `HOST_FIXED_MEMORY_UNCHECKED`, tools/wasm2c_patch.py),
+  so it must never move, and wasm2c's runtime without mmap grows by realloc.
+  Fibers and compositor workers get 4 MiB native stacks.
+- **Hardware threads:** the game on 0; SDL's sound thread and the job thread
+  on 1 (the other half of the game's core); four drawing helpers on 2 to 5.
 
 ## Building
 
