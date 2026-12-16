@@ -38,7 +38,8 @@ game compiled to wasm32, translated to C by wasm2c, linked with the host.
 
 ## Building
 
-    # stage one (eidos's wasm32 build) as on the desktop, then wasm-opt and
+    # stage one (eidos's wasm32 build) as on the desktop, with -DEIDOS_TLS=OFF
+    # (no online play on the 360: Mbed TLS is left out), then wasm-opt and
     # wasm2c (WABT main) into <w2c dir>, as host/CMakeLists.txt does
     cmake -S host/xsdk -B build-360 -G Ninja \
         -DCMAKE_TOOLCHAIN_FILE=<xsdk>/cmake/xsdk.cmake \
