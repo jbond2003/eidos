@@ -1252,9 +1252,7 @@ void w2c_env_SDL_UploadToGPUTexture(struct w2c_env *e, u32 cp, u32 src, u32 dst,
     u32 x = F32(dst, WTextureRegion, x), y = F32(dst, WTextureRegion, y);
     u32 w = F32(dst, WTextureRegion, w), h = F32(dst, WTextureRegion, h);
     u32 bpp, row;
-    int c;
-    const u8 *from;
-    Uint64 t0;
+    int c, whole = 0;
 
     (void)e;
     (void)cp;
@@ -1265,42 +1263,35 @@ void w2c_env_SDL_UploadToGPUTexture(struct w2c_env *e, u32 cp, u32 src, u32 dst,
     if (ppr == 0) {
         ppr = w;
     }
-    if (x != 0 || w != t->w || !h || y >= t->h || h > t->h - y || ppr < w ||
-        off > tb->size || ppr > (tb->size - off) / h / bpp) {
+    row = ppr * bpp;
+    if (t->shadow == NULL && ppr == t->w && !(t->usage & SDL_GPU_TEXTUREUSAGE_COLOR_TARGET) && t->ncopies > 1) {
+        /* (a new texture's copies are zeroed, as this is; a target's pixels are the GPU's, so it has none) */
+        t->shadow = (u8 *)calloc((size_t)t->h, (size_t)row);
+    }
+    if (ppr != t->w && t->shadow != NULL) {
+        free(t->shadow);            /* (rows of another length: no whole picture to keep) */
+        t->shadow = NULL;
+    }
+    if (x != 0 || w != t->w || y + h > t->h || off + row * h > tb->size) {
         SAY_ONCE("eidos360: GPU: an upload of part of a row (%u,%u %ux%u of %ux%u) is not done", (unsigned)x,
                  (unsigned)y, (unsigned)w, (unsigned)h, (unsigned)t->w, (unsigned)t->h);
         return;
     }
-    row = ppr * bpp;
-    from = (const u8 *)host_ptr(tb->block + off, row * h);
-    if (ppr != t->w && t->shadow != NULL) {
-        free(t->shadow);
-        t->shadow = NULL;
-    }
-    if (h != t->h && !cycle && ppr == t->w && !(t->usage & SDL_GPU_TEXTUREUSAGE_COLOR_TARGET) &&
-        t->ncopies > 1 && !(serial_done(t->used[t->cur]) && t->used[t->cur] != g_serial)) {
-        /* Only a busy partial update needs a shadow. Full-frame pictures
-         * (including sg_pic_flush's UI canvas) never pay for a second copy.
-         * Only the CPU writes these textures, so seed from the current
-         * version even when the GPU is sampling it. */
-        t0 = SDL_GetTicksNS();
-        if (t->shadow == NULL) {
-            t->shadow = (u8 *)malloc((size_t)t->h * row);
-            if (t->shadow != NULL) {
-                xsdk_texture_download_rows(&t->copy[t->cur], 0, 0, t->h, t->shadow, row);
-            }
-        }
-        if (t->shadow != NULL) {
-            memcpy(t->shadow + (size_t)y * row, from, (size_t)row * h);
-            from = t->shadow;
-            y = 0;
-            h = t->h;
-        }
-        g_st.upload_ns += SDL_GetTicksNS() - t0;
-    }
-    if (h == t->h || cycle) {
+    if ((y == 0 && h == t->h) || cycle) {
         /* the whole texture, or the old texels may go: a copy no draw reads */
         c = writable_copy(t->used, t->ncopies, t->cur);
+    } else if (t->shadow != NULL && !(serial_done(t->used[t->cur]) && t->used[t->cur] != g_serial)) {
+        /* Part of the rows, and a draw the GPU has not finished still reads the copy they belong in (the
+         * interface's canvas, each frame: the wait for it was 3 to 9 ms a frame on the console).  The other copy
+         * takes the whole picture from the CPU's own instead: a megabyte is about a millisecond. */
+        const Uint64 t0 = SDL_GetTicksNS();
+
+        memcpy(t->shadow + (size_t)y * row, host_ptr(tb->block + off, row * h), (size_t)row * h);
+        c = writable_copy(t->used, t->ncopies, t->cur);
+        xsdk_texture_upload_rows(&t->copy[c], 0, 0, t->h, t->shadow, row);
+        g_st.upload_ns += SDL_GetTicksNS() - t0;
+        g_st.upload_bytes += (uint64_t)row * t->h;
+        whole = 1;
     } else {
         /* part of the rows: the rest must stay, so the same copy, once free */
         c = t->cur;
@@ -1308,13 +1299,17 @@ void w2c_env_SDL_UploadToGPUTexture(struct w2c_env *e, u32 cp, u32 src, u32 dst,
         wait_serial(t->used[c]);
         g_why = W_OTHER;
     }
-    t0 = SDL_GetTicksNS();
-    if (t->shadow != NULL && from != t->shadow) {
-        memcpy(t->shadow + (size_t)y * row, from, (size_t)row * h);
+    if (!whole) {
+        const Uint64 t0 = SDL_GetTicksNS();
+        const u8 *from = (const u8 *)host_ptr(tb->block + off, row * h);
+
+        if (t->shadow != NULL) {
+            memcpy(t->shadow + (size_t)y * row, from, (size_t)row * h);
+        }
+        xsdk_texture_upload_rows(&t->copy[c], 0, y, h, from, row);
+        g_st.upload_ns += SDL_GetTicksNS() - t0;
+        g_st.upload_bytes += (uint64_t)row * h;
     }
-    xsdk_texture_upload_rows(&t->copy[c], 0, y, h, from, row);
-    g_st.upload_ns += SDL_GetTicksNS() - t0;
-    g_st.upload_bytes += (uint64_t)row * h;
     xsdk_gpu_invalidate(t->copy[c].address, t->copy[c].size_bytes);
     t->cur = c;
     if (g_edram.tex == t) {
@@ -2193,17 +2188,7 @@ void w2c_env_SDL_BlitGPUTexture(struct w2c_env *e, u32 cmd, u32 info)
 
             fullscreen_clear(black, 0.f, 0, 0, write, 1);
         }
-        /* Resolves preserve tile zero (set_resolve_clears(false, false)).
-         * For a full-size scene already there, present those pixels directly.
-         * Scaled, cropped, tiled or previously replaced images need the blit. */
-        if (g_edram.tex == s && g_edram.copy == s->cur && s->target_format == XSDK_TARGET_8_8_8_8 &&
-            g_edram.w == g_frame_w && g_edram.h == g_frame_h && s->w == g_frame_w && s->h == g_frame_h &&
-            dx0 == 0 && dy0 == 0 && dx1 == g_frame_w && dy1 == g_frame_h &&
-            uv[0] == 0 && uv[1] == 0 && uv[2] == 1 && uv[3] == 1) {
-            g_st.direct++;
-        } else {
-            copy_quad(&s->copy[s->cur], smp, uv, dx0, dy0, dx1, dy1, g_frame_w, g_frame_h);
-        }
+        copy_quad(&s->copy[s->cur], smp, uv, dx0, dy0, dx1, dy1, g_frame_w, g_frame_h);
         xsdk_gpu_resolve(address, g_frame_w, g_frame_h, 0xFF000000u);
         const uint64_t resolved = SDL_GetPerformanceCounter();
         xsdk_present_end();
