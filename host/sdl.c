@@ -735,6 +735,10 @@ u32 w2c_env_SDL_RenderTexture(struct w2c_env *e, u32 r, u32 t, u32 src, u32 dst)
 u32 w2c_env_SDL_CreateTexture(struct w2c_env *e, u32 r, u32 fmt, u32 access, u32 w, u32 h)
 {
     (void)e;
+    if (getenv("EIDOS_HOST_TEXLOG") != NULL) {
+        fprintf(stderr, "host: texture %ux%u format 0x%08X access %u\n", (unsigned)w, (unsigned)h,
+                (unsigned)fmt, (unsigned)access);
+    }
     return handle_of(SDL_CreateTexture((SDL_Renderer *)handle_ptr(r), host_pixfmt(fmt),
                                        (SDL_TextureAccess)access, (int)w, (int)h));
 }

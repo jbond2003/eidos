@@ -24,6 +24,7 @@
  */
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -237,6 +238,7 @@ HostXsdkTexture *host_xsdk_texture_create(uint32_t module_format, int w, int h)
     if (t == NULL) {
         return NULL;
     }
+    xsdk_log_write("eidos360: texture %dx%d, SDL format 0x%08X", w, h, (unsigned)module_format);
     t->w = (uint32_t)w;
     t->h = (uint32_t)h;
     t->linear = 1;                    /* SDL's default scale mode */
@@ -297,6 +299,78 @@ void host_xsdk_texture_scale(HostXsdkTexture *t, int mode)
     }
 }
 
+/* EIDOS_360_SHOT=N in env.txt: the pixels of each texture updated at
+ * every Nth present (the first 24 pictures), as the game handed them over, saved beside default.xex as
+ * shot_<n>_<w>x<h>.bmp (a check of the game's own picture against what the
+ * TV shows). */
+static unsigned g_presents;
+static int g_shot_at = -1;
+
+static void put32le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+static void shot(const HostXsdkTexture *t, const void *pixels, int pitch)
+{
+    static int count;
+    char path[96];
+    uint8_t head[54];
+    uint8_t *row;
+    SDL_IOStream *f;
+    uint32_t x, y;
+
+    if (g_shot_at < 0) {
+        const char *e = getenv("EIDOS_360_SHOT");
+
+        g_shot_at = e != NULL ? atoi(e) : 0;
+    }
+    if (g_shot_at <= 0 || g_presents == 0 || g_presents % (unsigned)g_shot_at != 0 || count >= 24) {
+        return;
+    }
+    snprintf(path, sizeof path, "game:/shot_%u_%ux%u_%d.bmp", g_presents, (unsigned)t->w, (unsigned)t->h, count++);
+    f = SDL_IOFromFile(path, "wb");
+    row = (uint8_t *)malloc((size_t)t->w * 4u);
+    if (f == NULL || row == NULL) {
+        xsdk_log_write("eidos360: cannot write %s", path);
+        if (f != NULL) {
+            SDL_CloseIO(f);
+        }
+        free(row);
+        return;
+    }
+    memset(head, 0, sizeof head);
+    head[0] = 'B';
+    head[1] = 'M';
+    put32le(head + 2, 54u + t->w * t->h * 4u);
+    put32le(head + 10, 54);
+    put32le(head + 14, 40);
+    put32le(head + 18, t->w);
+    put32le(head + 22, (uint32_t)-(int32_t)t->h);   /* top-down */
+    head[26] = 1;
+    head[28] = 32;
+    SDL_WriteIO(f, head, sizeof head);
+    for (y = 0; y < t->h; y++) {
+        const uint8_t *s = (const uint8_t *)pixels + (size_t)y * (size_t)pitch;
+
+        for (x = 0; x < t->w; x++) {          /* R, G, B, A (or B, G, R, A) to B, G, R, A */
+            int bgra = t->copy[0].format == XSDK_FORMAT_B8G8R8A8;
+
+            row[x * 4 + 0] = s[x * 4 + (bgra ? 0 : 2)];
+            row[x * 4 + 1] = s[x * 4 + 1];
+            row[x * 4 + 2] = s[x * 4 + (bgra ? 2 : 0)];
+            row[x * 4 + 3] = s[x * 4 + 3];
+        }
+        SDL_WriteIO(f, row, t->w * 4u);
+    }
+    SDL_CloseIO(f);
+    free(row);
+    xsdk_log_write("eidos360: saved %s", path);
+}
+
 /* The game's pixels, rows pitch bytes apart, for rect (NULL: the whole
  * texture) into the copy the GPU is not reading. */
 void host_xsdk_texture_update(HostXsdkTexture *t, const SDL_Rect *rect, const void *pixels, int pitch)
@@ -317,6 +391,7 @@ void host_xsdk_texture_update(HostXsdkTexture *t, const SDL_Rect *rect, const vo
                        (size_t)t->w * 4u);
             }
         }
+        shot(t, pixels, pitch);
         wait_copy(t, next);
         xsdk_texture_upload(&t->copy[next], 0, pixels, (uint32_t)pitch);
     } else {
@@ -475,6 +550,7 @@ void host_xsdk_present(void)
         g.fence[g.block] = 0;
     }
     g.quads = 0;
+    g_presents++;
     t2 = SDL_GetPerformanceCounter();
     stats(start, t1 - start, t2 - t1);
 }
