@@ -64,4 +64,6 @@ target_compile_definitions(eidos360 PRIVATE
     WASM_RT_SKIP_SIGNAL_RECOVERY=1
     WASM_RT_TRAP_HANDLER=host_trap)
 target_link_libraries(eidos360 PRIVATE ${SDL3_XENON}/build-xsdk/libSDL3.a)
+# The GPU's picture of the game's screens (xsdk_video.c): writes eidos360_shaders.h.
+xsdk_add_shaders(eidos360 screen.vert screen.frag)
 xsdk_add_xex(eidos360 TITLE_ID 0x45443630 NAME "eidos360" VERSION 0.0.1.0)

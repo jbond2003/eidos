@@ -2,25 +2,30 @@
  * host/xsdk/xsdk_video.c -- the picture on the Xbox 360 (xsdk).
  *
  * SDL's console port (SDL-xenon) has no video driver of the console's own,
- * so the game draws with SDL's software renderer into an offscreen window
- * the size of the TV's frame (1280x720), and each SDL_RenderPresent hands
- * that window's pixels to the console here: they are copied straight into
- * the next front buffer xsdk shows at vblank, with no GPU draw.  A front
- * buffer is a tiled texture whose texels are bytes B, G, R, A (xsdk
- * samples/hello), so the pixels are converted to SDL's BGRX8888 first,
- * which on a big-endian CPU is that byte order.
+ * and SDL's software renderer stretching the DS screens to 1280x720 took
+ * about half of every frame on the console.  So the game's few renderer
+ * calls are taken over here (host/sdl.c, __XSDK__): each texture the game
+ * makes in a format below is also a texture in GPU memory, SDL_UpdateTexture
+ * copies the game's pixels into it, SDL_RenderTexture to the window is
+ * noted, and SDL_RenderPresent has the GPU draw the noted pictures, scaled
+ * and filtered as the game asked, into eDRAM, then resolve the frame into
+ * the next front buffer.
  *
- * The first picture's route; the GPU scaling of the DS screens comes later.
+ * The game's textures hold bytes R, G, B, A (SDL's ABGR8888 on its
+ * little-endian memory) or B, G, R, A (ARGB8888): the GPU reads those
+ * bytes as they are (XSDK_FORMAT_R8G8B8A8 and _B8G8R8A8).  Each has two
+ * copies in GPU memory, an update writing the one the GPU is not reading:
+ * it waits for the fence of the last frame that drew that copy.
  *
  * Every 120 frames the log gets one "frame:" line of averages in ms: the
- * whole frame (present to present), the game's part (from the last present's
- * end to this one's start: the module's code and SDL's software drawing of
- * the frame), SDL_RenderPresent, the conversion, the wait for a free front
- * buffer and the upload into it.
+ * whole frame (present to present), the game's part (the module's code
+ * between presents, uploads left out), the texture uploads, the wait for a
+ * free front buffer and the GPU commands for the frame.
  */
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <SDL3/SDL.h>
@@ -28,21 +33,67 @@
 #include "xsdk/gpu.h"
 #include "xsdk/log.h"
 #include "xsdk/present.h"
+#include "xsdk/shader.h"
 #include "xsdk/texture.h"
 
+#include "eidos360_shaders.h"
 #include "xsdk_host.h"
 
-enum { BUFFERS = 3, SWAP_INTERVAL = 1, BEGIN_TIMEOUT_MS = 5000, MAX_W = 1280, MAX_H = 720 };
+enum {
+    BUFFERS = 3, SWAP_INTERVAL = 1, BEGIN_TIMEOUT_MS = 5000, WAIT_TIMEOUT_MS = 1000,
+    COPIES = 2,
+    /* pictures in a frame; the game draws two screens and a panel */
+    MAX_QUADS = 16,
+    /* a vertex: x, y in pixels, then u, v */
+    VERTEX_FLOATS = 4, STRIDE_BYTES = VERTEX_FLOATS * 4, QUAD_VERTICES = 6,
+    QUAD_BYTES = QUAD_VERTICES * STRIDE_BYTES,
+    /* a frame's vertices; one block a front buffer, and one spare */
+    BLOCKS = BUFFERS + 1, BLOCK_BYTES = MAX_QUADS * QUAD_BYTES,
+};
 
-static int g_open;
-static uint32_t g_w, g_h;
-static uint32_t g_rows[MAX_W * MAX_H];   /* the converted frame: 3.5 MiB */
+static const XsdkVertexElement layout[] = {
+    { .usage = XSDK_USAGE_POSITION, .format = XSDK_VERTEX_FLOAT2, .offset_bytes = 0 },
+    { .usage = XSDK_USAGE_TEXCOORD, .format = XSDK_VERTEX_FLOAT2, .offset_bytes = 8 },
+};
+
+struct HostXsdkTexture {
+    uint32_t w, h;
+    int linear;                      /* SDL's scale mode: 0 nearest */
+    int cur;                         /* the copy the last update wrote */
+    int ready;                       /* an update wrote it */
+    XsdkTexture copy[COPIES];
+    uint32_t fence[COPIES];          /* the last frame that drew each copy */
+    uint8_t *shadow;                 /* the pixels, made at a first partial update */
+};
+
+typedef struct {
+    HostXsdkTexture *tex;
+    int copy;
+} Quad;
+
+static struct {
+    int open;
+    uint32_t w, h;
+    XsdkShader vertex, pixel;
+    XsdkSamplerState sampler[2];     /* nearest, linear */
+    XsdkBlendState blend;
+    XsdkDepthStencilState depth;
+    XsdkRasterState raster;
+    volatile uint32_t *ring;
+    uint32_t ring_address;
+    uint32_t fence[BLOCKS];
+    int block;
+    Quad quad[MAX_QUADS];
+    int quads;
+    uint32_t clear_argb;
+} g;
 
 enum { STAT_FRAMES = 120 };
 static struct {
-    uint64_t last_end, last_start;          /* the previous present's end and start */
-    uint64_t frame, game, sdl, convert, wait, upload;
-    unsigned n, reported;
+    uint64_t last_start;
+    uint64_t upload_now;                /* uploads since the last present */
+    uint64_t frame, game, upload, wait, draw;
+    unsigned n;
 } g_st;
 
 static double ms(uint64_t ticks, unsigned n)
@@ -50,27 +101,68 @@ static double ms(uint64_t ticks, unsigned n)
     return n != 0 ? (double)ticks * 1000.0 / (double)SDL_GetPerformanceFrequency() / (double)n : 0.0;
 }
 
-static void stats(uint64_t start, uint64_t sdl, uint64_t conv, uint64_t wait, uint64_t up, uint64_t end)
+static void stats(uint64_t start, uint64_t wait, uint64_t draw)
 {
-    if (g_st.last_end != 0) {
-        g_st.frame += start - g_st.last_start;
-        g_st.game += (start - sdl) - g_st.last_end;
-        g_st.sdl += sdl;
-        g_st.convert += conv;
+    if (g_st.last_start != 0) {
+        uint64_t frame = start - g_st.last_start;
+
+        g_st.frame += frame;
+        g_st.game += frame > g_st.upload_now ? frame - g_st.upload_now : 0;
+        g_st.upload += g_st.upload_now;
         g_st.wait += wait;
-        g_st.upload += up;
+        g_st.draw += draw;
         if (++g_st.n == STAT_FRAMES) {
-            xsdk_log_write("frame: %u frames: %.1f ms a frame (%.1f fps): game %.1f, SDL present %.1f, "
-                           "convert %.1f, wait for buffer %.1f, upload %.1f",
+            xsdk_log_write("frame: %u frames: %.1f ms a frame (%.1f fps): game %.1f, texture uploads %.1f, "
+                           "wait for buffer %.1f, GPU commands %.1f",
                            g_st.n, ms(g_st.frame, g_st.n),
                            g_st.frame != 0 ? (double)SDL_GetPerformanceFrequency() * g_st.n / (double)g_st.frame : 0.0,
-                           ms(g_st.game, g_st.n), ms(g_st.sdl, g_st.n), ms(g_st.convert, g_st.n),
-                           ms(g_st.wait, g_st.n), ms(g_st.upload, g_st.n));
+                           ms(g_st.game, g_st.n), ms(g_st.upload, g_st.n), ms(g_st.wait, g_st.n),
+                           ms(g_st.draw, g_st.n));
             memset(&g_st.frame, 0, sizeof g_st - offsetof(__typeof__(g_st), frame));
         }
     }
     g_st.last_start = start;
-    g_st.last_end = end;
+    g_st.upload_now = 0;
+}
+
+static int make_gpu_state(void)
+{
+    NTSTATUS st = xsdk_shader_load(&g.vertex, screen_vert.container, screen_vert.container_bytes);
+    XsdkSampler s = { .mip_filter = XSDK_FILTER_POINT, .address_u = XSDK_ADDRESS_CLAMP,
+                      .address_v = XSDK_ADDRESS_CLAMP, .address_w = XSDK_ADDRESS_CLAMP };
+    const XsdkBlend blend = { .color_source = XSDK_BLEND_SRC_ALPHA,
+                              .color_dest = XSDK_BLEND_ONE_MINUS_SRC_ALPHA,
+                              .color_op = XSDK_BLEND_OP_ADD,
+                              .alpha_source = XSDK_BLEND_ONE,
+                              .alpha_dest = XSDK_BLEND_ONE_MINUS_SRC_ALPHA,
+                              .alpha_op = XSDK_BLEND_OP_ADD,
+                              .write_mask = XSDK_WRITE_ALL };
+
+    if (NT_SUCCESS(st)) {
+        st = xsdk_shader_load(&g.pixel, screen_frag.container, screen_frag.container_bytes);
+    }
+    if (NT_SUCCESS(st)) {
+        st = xsdk_shader_set_vertex_layout(&g.vertex, layout, sizeof layout / sizeof layout[0],
+                                           (const uint32_t[]){ STRIDE_BYTES });
+    }
+    if (!NT_SUCCESS(st)) {
+        xsdk_log_write("eidos360: loading the screen shaders failed: 0x%08X", (unsigned)st);
+        return -1;
+    }
+    s.mag_filter = s.min_filter = XSDK_FILTER_POINT;
+    xsdk_texture_sampler_state(&g.sampler[0], &s);
+    s.mag_filter = s.min_filter = XSDK_FILTER_LINEAR;
+    xsdk_texture_sampler_state(&g.sampler[1], &s);
+    xsdk_gpu_blend_state(&g.blend, &blend);
+    xsdk_gpu_depth_stencil_state(&g.depth, &(const XsdkDepthStencil){ .depth_test = false });
+    xsdk_gpu_raster_state(&g.raster, &(const XsdkRaster){ .cull = XSDK_CULL_NONE });
+    g.ring = xsdk_gpu_alloc(BLOCKS * BLOCK_BYTES);
+    if (g.ring == NULL) {
+        xsdk_log_write("eidos360: xsdk_gpu_alloc(%u) for the vertices failed", (unsigned)(BLOCKS * BLOCK_BYTES));
+        return -1;
+    }
+    g.ring_address = xsdk_gpu_address(g.ring);
+    return 0;
 }
 
 int host_xsdk_video_open(uint32_t *w, uint32_t *h)
@@ -81,65 +173,258 @@ int host_xsdk_video_open(uint32_t *w, uint32_t *h)
         xsdk_log_write("eidos360: xsdk_gpu_open failed: 0x%08X", (unsigned)st);
         return -1;
     }
-    st = xsdk_present_open(XSDK_DISPLAY_720P, BUFFERS, SWAP_INTERVAL, &g_w, &g_h);
+    if (make_gpu_state() != 0) {
+        return -1;
+    }
+    st = xsdk_present_open(XSDK_DISPLAY_720P, BUFFERS, SWAP_INTERVAL, &g.w, &g.h);
     if (!NT_SUCCESS(st)) {
         xsdk_log_write("eidos360: xsdk_present_open failed: 0x%08X", (unsigned)st);
         return -1;
     }
-    if (g_w > MAX_W || g_h > MAX_H) {
-        xsdk_log_write("eidos360: a %ux%u frame is larger than %ux%u", (unsigned)g_w, (unsigned)g_h, MAX_W, MAX_H);
-        return -1;
-    }
-    xsdk_log_write("eidos360: the frame is %ux%u", (unsigned)g_w, (unsigned)g_h);
-    g_open = 1;
+    xsdk_log_write("eidos360: the frame is %ux%u, drawn by the GPU", (unsigned)g.w, (unsigned)g.h);
+    g.clear_argb = 0xFF000000u;
+    g.open = 1;
     if (w != NULL) {
-        *w = g_w;
+        *w = g.w;
     }
     if (h != NULL) {
-        *h = g_h;
+        *h = g.h;
     }
     return 0;
 }
 
 void host_xsdk_video_close(void)
 {
-    if (g_open) {
+    if (g.open) {
+        xsdk_gpu_wait(xsdk_gpu_fence(), WAIT_TIMEOUT_MS);
         xsdk_present_close();
         xsdk_gpu_close();
-        g_open = 0;
+        g.open = 0;
     }
 }
 
-/* The window's pixels to the TV: the window's top left at the frame's,
- * black past its edges. */
-void host_xsdk_present_window(SDL_Window *window, uint64_t sdl_ticks)
-{
-    uint64_t start = SDL_GetPerformanceCounter(), t1, t2, t3;
-    SDL_Surface *s;
-    uint32_t address;
-    XsdkTexture frame;
-    NTSTATUS st;
-    int w, h;
+/* ------------------------------------------------------------------ */
+/* Textures                                                            */
+/* ------------------------------------------------------------------ */
 
-    if (!g_open || window == NULL || (s = SDL_GetWindowSurface(window)) == NULL) {
-        return;
+HostXsdkTexture *host_xsdk_texture_create(uint32_t module_format, int w, int h)
+{
+    static const uint32_t no_alpha[4] = { XSDK_CHANNEL_RED, XSDK_CHANNEL_GREEN, XSDK_CHANNEL_BLUE, XSDK_CHANNEL_ONE };
+    HostXsdkTexture *t;
+    uint32_t format;
+    int opaque = 0, i;
+
+    if (!g.open || w <= 0 || h <= 0 || w > XSDK_TEXTURE_MAX_SIZE || h > XSDK_TEXTURE_MAX_SIZE) {
+        return NULL;
     }
-    w = s->w < (int)g_w ? s->w : (int)g_w;
-    h = s->h < (int)g_h ? s->h : (int)g_h;
-    memset(g_rows, 0, (size_t)g_w * g_h * 4u);
-    if (w > 0 && h > 0
-        && !SDL_ConvertPixels(w, h, s->format, s->pixels, s->pitch, SDL_PIXELFORMAT_BGRX8888, g_rows,
-                              (int)g_w * 4)) {
+    switch (module_format) {
+    case SDL_PIXELFORMAT_XBGR8888: opaque = 1; /* fall through */
+    case SDL_PIXELFORMAT_ABGR8888: format = XSDK_FORMAT_R8G8B8A8; break;
+    case SDL_PIXELFORMAT_XRGB8888: opaque = 1; /* fall through */
+    case SDL_PIXELFORMAT_ARGB8888: format = XSDK_FORMAT_B8G8R8A8; break;
+    default: {
         static int said;
 
         if (!said) {
             said = 1;
-            xsdk_log_write("eidos360: SDL_ConvertPixels failed: %s", SDL_GetError());
+            xsdk_log_write("eidos360: a texture of SDL format 0x%08X is left to SDL and not shown",
+                           (unsigned)module_format);
+        }
+        return NULL;
+    }
+    }
+    t = (HostXsdkTexture *)calloc(1, sizeof *t);
+    if (t == NULL) {
+        return NULL;
+    }
+    t->w = (uint32_t)w;
+    t->h = (uint32_t)h;
+    t->linear = 1;                    /* SDL's default scale mode */
+    for (i = 0; i < COPIES; i++) {
+        NTSTATUS st = xsdk_texture_create(&t->copy[i], format, t->w, t->h, 1, true);
+
+        if (!NT_SUCCESS(st)) {
+            xsdk_log_write("eidos360: xsdk_texture_create %dx%d failed: 0x%08X", w, h, (unsigned)st);
+            while (i-- > 0) {
+                xsdk_texture_free(&t->copy[i]);
+            }
+            free(t);
+            return NULL;
+        }
+        if (opaque) {
+            xsdk_texture_swizzle(&t->copy[i], no_alpha);
         }
     }
-    t1 = SDL_GetPerformanceCounter();
+    return t;
+}
+
+static void wait_copy(HostXsdkTexture *t, int i)
+{
+    if (t->fence[i] != 0) {
+        NTSTATUS st = xsdk_gpu_wait(t->fence[i], WAIT_TIMEOUT_MS);
+
+        if (!NT_SUCCESS(st)) {
+            xsdk_log_write("eidos360: xsdk_gpu_wait for a texture failed: 0x%08X", (unsigned)st);
+        }
+        t->fence[i] = 0;
+    }
+}
+
+void host_xsdk_texture_destroy(HostXsdkTexture *t)
+{
+    int i;
+
+    if (t == NULL) {
+        return;
+    }
+    for (i = 0; i < g.quads; i++) {
+        if (g.quad[i].tex == t) {
+            g.quad[i].tex = NULL;
+        }
+    }
+    for (i = 0; i < COPIES; i++) {
+        wait_copy(t, i);
+        xsdk_texture_free(&t->copy[i]);
+    }
+    free(t->shadow);
+    free(t);
+}
+
+void host_xsdk_texture_scale(HostXsdkTexture *t, int mode)
+{
+    if (t != NULL) {
+        t->linear = mode != 0;      /* SDL_SCALEMODE_NEAREST is 0 */
+    }
+}
+
+/* The game's pixels, rows pitch bytes apart, for rect (NULL: the whole
+ * texture) into the copy the GPU is not reading. */
+void host_xsdk_texture_update(HostXsdkTexture *t, const SDL_Rect *rect, const void *pixels, int pitch)
+{
+    uint64_t t0 = SDL_GetPerformanceCounter();
+    int next;
+
+    if (t == NULL || pixels == NULL) {
+        return;
+    }
+    next = t->cur ^ 1;
+    if (rect == NULL || (rect->x == 0 && rect->y == 0 && rect->w == (int)t->w && rect->h == (int)t->h)) {
+        if (t->shadow != NULL) {
+            uint32_t y;
+
+            for (y = 0; y < t->h; y++) {
+                memcpy(t->shadow + (size_t)y * t->w * 4u, (const uint8_t *)pixels + (size_t)y * (size_t)pitch,
+                       (size_t)t->w * 4u);
+            }
+        }
+        wait_copy(t, next);
+        xsdk_texture_upload(&t->copy[next], 0, pixels, (uint32_t)pitch);
+    } else {
+        /* a part: kept in a copy of the whole picture, which goes up whole */
+        int x0 = rect->x < 0 ? 0 : rect->x, y0 = rect->y < 0 ? 0 : rect->y;
+        int x1 = rect->x + rect->w, y1 = rect->y + rect->h, y;
+
+        if (x1 > (int)t->w) {
+            x1 = (int)t->w;
+        }
+        if (y1 > (int)t->h) {
+            y1 = (int)t->h;
+        }
+        if (t->shadow == NULL) {
+            t->shadow = (uint8_t *)calloc((size_t)t->w * t->h, 4);
+            if (t->shadow == NULL) {
+                return;
+            }
+            if (t->ready) {
+                xsdk_texture_download_rows(&t->copy[t->cur], 0, 0, t->h, t->shadow, t->w * 4u);
+            }
+        }
+        for (y = y0; y < y1 && x1 > x0; y++) {
+            memcpy(t->shadow + ((size_t)y * t->w + (size_t)x0) * 4u,
+                   (const uint8_t *)pixels + (size_t)(y - rect->y) * (size_t)pitch + (size_t)(x0 - rect->x) * 4u,
+                   (size_t)(x1 - x0) * 4u);
+        }
+        wait_copy(t, next);
+        xsdk_texture_upload(&t->copy[next], 0, t->shadow, t->w * 4u);
+    }
+    xsdk_gpu_invalidate(t->copy[next].address, t->copy[next].size_bytes);
+    t->cur = next;
+    t->ready = 1;
+    g_st.upload_now += SDL_GetPerformanceCounter() - t0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Drawing                                                             */
+/* ------------------------------------------------------------------ */
+
+void host_xsdk_clear(uint8_t r, uint8_t gr, uint8_t b, uint8_t a)
+{
+    g.clear_argb = (uint32_t)a << 24 | (uint32_t)r << 16 | (uint32_t)gr << 8 | b;
+    g.quads = 0;
+}
+
+static void put(volatile uint32_t *v, float x, float y, float u, float w)
+{
+    union { float f; uint32_t u; } c;
+
+    c.f = x; v[0] = c.u;
+    c.f = y; v[1] = c.u;
+    c.f = u; v[2] = c.u;
+    c.f = w; v[3] = c.u;
+}
+
+/* src in the texture's pixels and dst in the renderer's output's (ow x oh),
+ * NULL for the whole of each, as SDL_RenderTexture takes them. */
+void host_xsdk_draw(HostXsdkTexture *t, const SDL_FRect *src, const SDL_FRect *dst, int ow, int oh)
+{
+    volatile uint32_t *v;
+    float sx = (float)g.w / (float)(ow > 0 ? ow : (int)g.w), sy = (float)g.h / (float)(oh > 0 ? oh : (int)g.h);
+    float x0, y0, x1, y1, u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+
+    if (!g.open || t == NULL || !t->ready || g.quads >= MAX_QUADS) {
+        return;
+    }
+    if (dst != NULL) {
+        x0 = dst->x * sx;
+        y0 = dst->y * sy;
+        x1 = (dst->x + dst->w) * sx;
+        y1 = (dst->y + dst->h) * sy;
+    } else {
+        x0 = y0 = 0.0f;
+        x1 = (float)g.w;
+        y1 = (float)g.h;
+    }
+    if (src != NULL) {
+        u0 = src->x / (float)t->w;
+        v0 = src->y / (float)t->h;
+        u1 = (src->x + src->w) / (float)t->w;
+        v1 = (src->y + src->h) / (float)t->h;
+    }
+    v = g.ring + (g.block * BLOCK_BYTES + g.quads * QUAD_BYTES) / 4;
+    put(v + 0, x0, y0, u0, v0);
+    put(v + 4, x1, y0, u1, v0);
+    put(v + 8, x0, y1, u0, v1);
+    put(v + 12, x0, y1, u0, v1);
+    put(v + 16, x1, y0, u1, v0);
+    put(v + 20, x1, y1, u1, v1);
+    g.quad[g.quads].tex = t;
+    g.quad[g.quads].copy = t->cur;
+    g.quads++;
+}
+
+void host_xsdk_present(void)
+{
+    uint64_t start = SDL_GetPerformanceCounter(), t1, t2;
+    const float to_clip[4] = { 2.0f / (float)g.w, -2.0f / (float)g.h, -1.0f, 1.0f };
+    uint32_t address, fence, block_address;
+    NTSTATUS st;
+    int i;
+
+    if (!g.open) {
+        return;
+    }
     st = xsdk_present_begin(&address, BEGIN_TIMEOUT_MS);
-    t2 = SDL_GetPerformanceCounter();
+    t1 = SDL_GetPerformanceCounter();
     if (!NT_SUCCESS(st)) {
         static int said;
 
@@ -147,13 +432,49 @@ void host_xsdk_present_window(SDL_Window *window, uint64_t sdl_ticks)
             said = 1;
             xsdk_log_write("eidos360: xsdk_present_begin failed: 0x%08X", (unsigned)st);
         }
+        g.quads = 0;
         return;
     }
-    if (NT_SUCCESS(xsdk_texture_init(&frame, XSDK_FORMAT_A8R8G8B8, g_w, g_h, 1, true))) {
-        xsdk_texture_attach(&frame, xsdk_present_pixels(address));
-        xsdk_texture_upload(&frame, 0, g_rows, g_w * 4u);
+    block_address = g.ring_address + (uint32_t)g.block * BLOCK_BYTES;
+    xsdk_gpu_invalidate(block_address, BLOCK_BYTES);
+    /* a resolve leaves no target, shaders or state behind */
+    xsdk_gpu_set_target(g.w, g.h);
+    xsdk_gpu_set_shaders(&g.vertex, &g.pixel);
+    xsdk_built_shader_set_literals(&screen_vert);
+    xsdk_built_shader_set_literals(&screen_frag);
+    xsdk_gpu_set_vertex_constants(SCREEN_VERT_PUSH, to_clip, SCREEN_VERT_PUSH_REGISTERS);
+    xsdk_gpu_set_blend(&g.blend);
+    xsdk_gpu_set_depth_stencil(&g.depth);
+    xsdk_gpu_set_raster(&g.raster);
+    for (i = 0; i < g.quads; i++) {
+        HostXsdkTexture *t = g.quad[i].tex;
+
+        if (t == NULL) {
+            continue;
+        }
+        xsdk_gpu_set_texture(SCREEN_FRAG_SAMPLER_0_0, &t->copy[g.quad[i].copy], &g.sampler[t->linear ? 1 : 0]);
+        xsdk_gpu_set_vertices(0, block_address + (uint32_t)i * QUAD_BYTES, QUAD_BYTES);
+        xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, QUAD_VERTICES);
     }
+    /* the frame into the front buffer, then eDRAM cleared for the next */
+    xsdk_gpu_resolve(address, g.w, g.h, g.clear_argb);
     xsdk_present_end();
-    t3 = SDL_GetPerformanceCounter();
-    stats(start, sdl_ticks, t1 - start, t2 - t1, t3 - t2, t3);
+    fence = xsdk_gpu_fence();
+    for (i = 0; i < g.quads; i++) {
+        if (g.quad[i].tex != NULL) {
+            g.quad[i].tex->fence[g.quad[i].copy] = fence;
+        }
+    }
+    g.fence[g.block] = fence;
+    g.block = (g.block + 1) % BLOCKS;
+    if (g.fence[g.block] != 0) {
+        st = xsdk_gpu_wait(g.fence[g.block], WAIT_TIMEOUT_MS);
+        if (!NT_SUCCESS(st)) {
+            xsdk_log_write("eidos360: xsdk_gpu_wait for the vertices failed: 0x%08X", (unsigned)st);
+        }
+        g.fence[g.block] = 0;
+    }
+    g.quads = 0;
+    t2 = SDL_GetPerformanceCounter();
+    stats(start, t1 - start, t2 - t1);
 }

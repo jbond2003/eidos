@@ -602,28 +602,120 @@ u32 w2c_env_SDL_SetRenderDrawColor(struct w2c_env *e, u32 r, u32 cr, u32 cg, u32
     return SDL_SetRenderDrawColor((SDL_Renderer *)handle_ptr(r), (Uint8)cr, (Uint8)cg, (Uint8)cb, (Uint8)ca);
 }
 
-u32 w2c_env_SDL_RenderClear(struct w2c_env *e, u32 r) { (void)e; return SDL_RenderClear((SDL_Renderer *)handle_ptr(r)); }
 #if defined(__XSDK__)
 #include "xsdk/xsdk_host.h"
-/* The Xbox 360 has no window on a screen: the frame SDL's software
- * renderer drew goes to the TV (host/xsdk/xsdk_video.c). */
-u32 w2c_env_SDL_RenderPresent(struct w2c_env *e, u32 r)
+/*
+ * The Xbox 360 has no window on a screen, and SDL's software renderer is
+ * too slow to stretch the screens there: the GPU draws the game's pictures
+ * (host/xsdk/xsdk_video.c).  A texture the GPU path took has its GPU twin
+ * here, by handle; clears, draws to the window and presents go to the GPU,
+ * and SDL's own texture is never filled.  While a texture is the render
+ * target, SDL draws as before (the game's prescale pass, which it skips on
+ * a software renderer).
+ */
+static HostXsdkTexture *g_xtex[HANDLES_MAX];
+static SDL_Renderer *g_xtarget_ren;
+
+static HostXsdkTexture *xtex(u32 t)
+{
+    return t > 0 && t < HANDLES_MAX ? g_xtex[t] : NULL;
+}
+
+u32 w2c_env_SDL_RenderClear(struct w2c_env *e, u32 r)
 {
     SDL_Renderer *ren = (SDL_Renderer *)handle_ptr(r);
-    bool ok;
+    Uint8 cr = 0, cg = 0, cb = 0, ca = 255;
 
     (void)e;
-    {
-        Uint64 t0 = SDL_GetPerformanceCounter();
-
-        ok = SDL_RenderPresent(ren);
-        host_xsdk_present_window(SDL_GetRenderWindow(ren), SDL_GetPerformanceCounter() - t0);
+    if (ren != NULL && ren == g_xtarget_ren) {
+        return SDL_RenderClear(ren);
     }
-    return ok;
+    SDL_GetRenderDrawColor(ren, &cr, &cg, &cb, &ca);
+    host_xsdk_clear(cr, cg, cb, ca);
+    return 1;
+}
+
+u32 w2c_env_SDL_RenderPresent(struct w2c_env *e, u32 r)
+{
+    (void)e;
+    (void)r;
+    host_xsdk_present();
+    return 1;
+}
+
+u32 w2c_env_SDL_SetRenderTarget(struct w2c_env *e, u32 r, u32 t)
+{
+    SDL_Renderer *ren = (SDL_Renderer *)handle_ptr(r);
+
+    (void)e;
+    g_xtarget_ren = t != 0 ? ren : NULL;
+    return SDL_SetRenderTarget(ren, (SDL_Texture *)handle_ptr(t));
+}
+
+u32 w2c_env_SDL_RenderTexture(struct w2c_env *e, u32 r, u32 t, u32 src, u32 dst)
+{
+    SDL_Renderer *ren = (SDL_Renderer *)handle_ptr(r);
+    HostXsdkTexture *x = xtex(t);
+    SDL_FRect a, b;
+
+    (void)e;
+    if (x != NULL && ren != g_xtarget_ren) {
+        int ow = 0, oh = 0;
+
+        SDL_GetCurrentRenderOutputSize(ren, &ow, &oh);
+        host_xsdk_draw(x, in_frect(src, &a), in_frect(dst, &b), ow, oh);
+        return 1;
+    }
+    return SDL_RenderTexture(ren, (SDL_Texture *)handle_ptr(t), in_frect(src, &a), in_frect(dst, &b));
+}
+
+u32 w2c_env_SDL_CreateTexture(struct w2c_env *e, u32 r, u32 fmt, u32 access, u32 w, u32 h)
+{
+    u32 t;
+
+    (void)e;
+    t = handle_of(SDL_CreateTexture((SDL_Renderer *)handle_ptr(r), host_pixfmt(fmt),
+                                    (SDL_TextureAccess)access, (int)w, (int)h));
+    if (t != 0 && t < HANDLES_MAX && access != SDL_TEXTUREACCESS_TARGET) {
+        host_xsdk_texture_destroy(g_xtex[t]);
+        g_xtex[t] = host_xsdk_texture_create(fmt, (int)w, (int)h);
+    }
+    return t;
+}
+
+void w2c_env_SDL_DestroyTexture(struct w2c_env *e, u32 t)
+{
+    (void)e;
+    if (xtex(t) != NULL) {
+        host_xsdk_texture_destroy(g_xtex[t]);
+        g_xtex[t] = NULL;
+    }
+    SDL_DestroyTexture((SDL_Texture *)handle_ptr(t));
+    handle_drop(t);
+}
+
+u32 w2c_env_SDL_UpdateTexture(struct w2c_env *e, u32 t, u32 rect, u32 pixels, u32 pitch)
+{
+    HostXsdkTexture *x = xtex(t);
+    SDL_Rect r;
+
+    (void)e;
+    if (x != NULL) {
+        host_xsdk_texture_update(x, in_rect(rect, &r), M(pixels), (int)pitch);
+        return 1;
+    }
+    return SDL_UpdateTexture((SDL_Texture *)handle_ptr(t), in_rect(rect, &r), M(pixels), (int)pitch);
+}
+
+u32 w2c_env_SDL_SetTextureScaleMode(struct w2c_env *e, u32 t, u32 mode)
+{
+    (void)e;
+    host_xsdk_texture_scale(xtex(t), (int)mode);
+    return SDL_SetTextureScaleMode((SDL_Texture *)handle_ptr(t), (SDL_ScaleMode)mode);
 }
 #else
+u32 w2c_env_SDL_RenderClear(struct w2c_env *e, u32 r) { (void)e; return SDL_RenderClear((SDL_Renderer *)handle_ptr(r)); }
 u32 w2c_env_SDL_RenderPresent(struct w2c_env *e, u32 r) { (void)e; return SDL_RenderPresent((SDL_Renderer *)handle_ptr(r)); }
-#endif
 
 u32 w2c_env_SDL_SetRenderTarget(struct w2c_env *e, u32 r, u32 t)
 {
@@ -667,6 +759,7 @@ u32 w2c_env_SDL_SetTextureScaleMode(struct w2c_env *e, u32 t, u32 mode)
     (void)e;
     return SDL_SetTextureScaleMode((SDL_Texture *)handle_ptr(t), (SDL_ScaleMode)mode);
 }
+#endif
 
 /* ------------------------------------------------------------------ */
 /* OpenGL context                                                      */
