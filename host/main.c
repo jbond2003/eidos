@@ -681,6 +681,8 @@ static char **mobile_args(int *argc)
      * eDRAM bands and about 60 ms a frame on the console */
     setenv("EIDOS_GL_ES", "1", 1);
     setenv("EIDOS_CONSOLE", "Xbox 360", 1);
+    /* build 13's pacing drew every late step (Juniper intro ran slower on the console): the old skipping */
+    setenv("EIDOS_360_LEGACY_PACE", "1", 0);
     setenv("EIDOS_ROM_FOLDER", "game:/", 1);
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
     /* SDL's sound thread on hardware thread 1 (with the battle map's job
