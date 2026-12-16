@@ -597,6 +597,14 @@ void w2c_eidos_sleep_ns(struct w2c_eidos *e, u64 ns)
     struct timespec ts;
 
     (void)e;
+#if defined(__XSDK__)
+    /* The console's shortest sleep takes 1 to 2 ms (xsdk docs/PITFALLS.md, "Sleeps"): the pacer's last stretch, which
+     * asks for 0.1 ms at a time, ran past the frame's time.  The game has hardware thread 0 to itself, so a short wait
+     * returns at once and the pacer looks at the clock again. */
+    if (ns < 1000000u) {
+        return;
+    }
+#endif
     ts.tv_sec = (time_t)(ns / 1000000000u);
     ts.tv_nsec = (long)(ns % 1000000000u);
     nanosleep(&ts, NULL);

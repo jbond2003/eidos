@@ -90,6 +90,21 @@ static struct {
 } g;
 
 enum { STAT_FRAMES = 120 };
+
+/* The lines for the first ten minutes (300 of them), then none: past the megabyte xsdk keeps for the log, a write that
+ * grows the file stopped the game's thread for 360 ms (xsdk docs/HARDWARE.md, "The log's file grows a unit at a time").  env.txt's
+ * EIDOS_360_STATS=1 keeps them coming. */
+static int stats_wanted(void)
+{
+    static int said, always = -1;
+
+    if (always < 0) {
+        const char *v = getenv("EIDOS_360_STATS");
+
+        always = v != NULL && v[0] != '\0' && v[0] != '0';
+    }
+    return always || said++ < 300;
+}
 static struct {
     uint64_t last_start;
     uint64_t upload_now;                /* uploads since the last present */
@@ -112,7 +127,9 @@ static void stats(uint64_t start, uint64_t wait, uint64_t draw)
         g_st.upload += g_st.upload_now;
         g_st.wait += wait;
         g_st.draw += draw;
-        if (++g_st.n == STAT_FRAMES) {
+        if (++g_st.n == STAT_FRAMES && !stats_wanted()) {
+            memset(&g_st.frame, 0, sizeof g_st - offsetof(__typeof__(g_st), frame));
+        } else if (g_st.n == STAT_FRAMES) {
             xsdk_log_write("frame: %u frames: %.1f ms a frame (%.1f fps): game %.1f, texture uploads %.1f, "
                            "wait for buffer %.1f, GPU commands %.1f",
                            g_st.n, ms(g_st.frame, g_st.n),
@@ -535,6 +552,8 @@ void host_xsdk_present(void)
     xsdk_gpu_invalidate(block_address, BLOCK_BYTES);
     /* a resolve leaves no target, shaders or state behind */
     xsdk_gpu_set_target(g.w, g.h);
+    /* pixel centres on whole coordinates: half a pixel up and left (xsdk_sdlgpu.c, set_viewport) */
+    xsdk_gpu_set_viewport(-0.5f, -0.5f, (float)g.w, (float)g.h, 0.f, 1.f);
     xsdk_gpu_set_shaders(&g.vertex, &g.pixel);
     xsdk_built_shader_set_literals(&screen_vert);
     xsdk_built_shader_set_literals(&screen_frag);

@@ -65,7 +65,7 @@ void main()
 	if (!inside && pc.m2.z > 0.5 && !hide && rowin) {
 		float cx = mod(floor(duv.x * 256.0), 512.0);
 		float cy = clamp(floor(duv.y * 192.0), 0.0, 191.0);
-		vec3 B = cx < 256.0 ? at(u_behind, vec2(floor(cx * pc.dims.x / 256.0), floor(cy * pc.dims.y / 192.0)), pc.dims.xy)
+		vec3 B = cx < 256.0 ? at(u_behind, vec2(floor(cx * pc.dims.x / 256.0), floor(cy * pc.dims.y / 192.0 + 0.002)), pc.dims.xy)
 		                    : at(u_side, vec2(cx - 256.0, cy), pc.dims.zw);
 		o_color = vec4(P + (1.0 - A) * B, 1.0);
 		return;

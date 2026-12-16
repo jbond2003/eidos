@@ -53,6 +53,14 @@
 #include "xsdk_host.h"
 #include "../../engine/platform/shaders/shaders_gen.h"
 
+/* xsdk's pixel centres sit on whole coordinates (D3D9's; xsdk docs/scope/57-text-and-ui.md, "Pixel centres"), SDL
+ * GPU's on halves: every viewport goes half a pixel up and left, so a quad's edges fall between pixels and a 1:1
+ * copy samples each texel at its centre (at its corner, a point sample took either neighbour: text broke up). */
+static void set_viewport(float x, float y, float w, float h, float min_depth, float max_depth)
+{
+    xsdk_gpu_set_viewport(x - 0.5f, y - 0.5f, w, h, min_depth, max_depth);
+}
+
 #define H(h) host_handle_ptr(h)
 #define OBJ(p) host_handle_of((void *)(p))
 
@@ -1485,7 +1493,7 @@ static u32 begin_tiled(u32 targets, u32 n, const XsdkColorTarget *ct, int has_de
         SAY_ONCE("eidos360: GPU: xsdk_gpu_begin_tiles failed: 0x%08X", (unsigned)st);
         return OBJ(&g_p);
     }
-    xsdk_gpu_set_viewport(0.f, 0.f, (float)g_p.w, (float)g_p.h, 0.f, 1.f);
+    set_viewport(0.f, 0.f, (float)g_p.w, (float)g_p.h, 0.f, 1.f);
     xsdk_gpu_set_scissor(0, 0, g_p.w, g_p.h);
     {
         static int said;
@@ -1578,7 +1586,7 @@ u32 w2c_env_SDL_BeginGPURenderPass(struct w2c_env *e, u32 cmd, u32 targets, u32 
         return begin_tiled(targets, n, ct, depth != 0, cdepth, cstencil);
     }
     xsdk_gpu_set_targets(w, h, ct, n, depth_tile);
-    xsdk_gpu_set_viewport(0.f, 0.f, (float)w, (float)h, 0.f, 1.f);
+    set_viewport(0.f, 0.f, (float)w, (float)h, 0.f, 1.f);
     xsdk_gpu_set_scissor(0, 0, w, h);
     /* a load: what the texture holds, drawn back unless eDRAM still has it */
     for (i = 0; i < n; i++) {
@@ -1937,7 +1945,7 @@ void w2c_env_SDL_SetGPUViewport(struct w2c_env *e, u32 pass, u32 v)
     (void)e;
     (void)pass;
     if (g_p.ok) {
-        xsdk_gpu_set_viewport(FF(v, SDL_GPUViewport, x), FF(v, SDL_GPUViewport, y), FF(v, SDL_GPUViewport, w),
+        set_viewport(FF(v, SDL_GPUViewport, x), FF(v, SDL_GPUViewport, y), FF(v, SDL_GPUViewport, w),
                               FF(v, SDL_GPUViewport, h), FF(v, SDL_GPUViewport, min_depth),
                               FF(v, SDL_GPUViewport, max_depth));
     }
@@ -1989,6 +1997,14 @@ void w2c_env_SDL_BlitGPUTexture(struct w2c_env *e, u32 cmd, u32 info)
             return;
         }
         xsdk_gpu_set_target(g_frame_w, g_frame_h);
+        set_viewport(0.f, 0.f, (float)g_frame_w, (float)g_frame_h, 0.f, 1.f);
+        if (dx0 > 0.f || dy0 > 0.f || dx1 < (float)g_frame_w || dy1 < (float)g_frame_h) {
+            /* eDRAM holds the last pass's pixels (no resolve clears): black where the picture is not */
+            static const float black[3][4] = { { 0.f, 0.f, 0.f, 1.f } };
+            static const int write[3] = { 1, 0, 0 };
+
+            fullscreen_clear(black, 0.f, 0, 0, write, 1);
+        }
         copy_quad(&s->copy[s->cur], smp, uv, dx0, dy0, dx1, dy1, g_frame_w, g_frame_h);
         xsdk_gpu_resolve(address, g_frame_w, g_frame_h, 0xFF000000u);
         xsdk_present_end();
@@ -2006,7 +2022,7 @@ void w2c_env_SDL_BlitGPUTexture(struct w2c_env *e, u32 cmd, u32 info)
             return;
         }
         xsdk_gpu_set_targets(d->w, d->h, &ct, 1, xsdk_gpu_color_target_tiles(d->w, d->h, ct.format));
-        xsdk_gpu_set_viewport(0.f, 0.f, (float)d->w, (float)d->h, 0.f, 1.f);
+        set_viewport(0.f, 0.f, (float)d->w, (float)d->h, 0.f, 1.f);
         xsdk_gpu_set_scissor(0, 0, d->w, d->h);
         if (F32(info, WBlitInfo, load_op) == SDL_GPU_LOADOP_LOAD &&
             (dx0 > 0.f || dy0 > 0.f || dx1 < (float)d->w || dy1 < (float)d->h)) {

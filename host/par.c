@@ -112,7 +112,8 @@ static int SDLCALL worker_main(void *arg)
         /* xsdk starts a thread on its creator's hardware thread (xsdk/thread.h), so every worker shared the main
          * thread's and the bands ran one after another: worker i moves to hardware thread i + 2 (the console's
          * six are 0 to 5, two to a core).  0 is the game's; 1, the other half of its core, has SDL's sound
-         * thread and the job thread (host/main.c), so the game's core is not shared with a band. */
+         * thread and the read-ahead (host/main.c), which mostly sleep, so the game's core is not shared with a
+         * band. */
         uint32_t hw = (uint32_t)(w - g_w) + 2u;
         NTSTATUS st = xsdk_thread_move(hw % 6u);
 
@@ -222,7 +223,9 @@ static int SDLCALL job_main(void *arg)
     SDL_SetTLS(&g_self, w, NULL);
     wasm_rt_init_thread();
 #if defined(__XSDK__)
-    (void)xsdk_thread_move(1u);     /* beside SDL's sound thread, off the game's (worker_main) */
+    /* off the game's core (0 and 1 are one core, and two busy threads there get half each: xsdk docs/GUIDE.md,
+     * "Threads"): it shares 5 with a drawing helper, below it in priority */
+    (void)xsdk_thread_move(5u);
 #endif
 #if !defined(__SWITCH__)            /* (its SDL3-on-SDL2 layer has no such call: host/switch/sdl3_on_sdl2.c) */
     SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_LOW);
@@ -413,6 +416,9 @@ static int SDLCALL ra_main(void *arg)
     char *dir = (char *)arg;
 
     SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_LOW);
+#if defined(__XSDK__)
+    (void)xsdk_thread_move(1u);     /* (xsdk starts a thread on its creator's hardware thread, the game's) */
+#endif
 #if defined(_WIN32)
     /* (the disk's own queue too: the game's reads go first) */
     (void)SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);

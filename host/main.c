@@ -688,6 +688,9 @@ static char **mobile_args(int *argc)
      * TIME_CRITICAL it took turns with the game's own thread on 0.  The
      * drawing helpers have 2 to 5. */
     SDL_SetHint(SDL_HINT_AUDIO_XSDK_HARDWARE_THREAD, "1");
+    /* the TV's frame is shown on the vblank at 60 Hz (xsdk_video.c), and the offscreen window says no rate: without
+     * this the game paced itself by its clock at the DS's 59.83 Hz, a frame shown twice every few seconds */
+    setenv("EIDOS_REFRESH_HZ", "60", 1);
 #else
     /* A phone draws with OpenGL ES and is played by touch: the hints show the DS's own button
      * letters (a connected pad still shows its own).  Android's curved

@@ -36,7 +36,7 @@ float wrapc(float v, float size, float rep, float flip)
 float mod6(float a8, float b8)
 {
 	float r = floor(((floor(a8 / 4.0) + 1.0) * (floor(b8 / 4.0) + 1.0) - 1.0) / 64.0);
-	return floor(min(r, 63.0) * 255.0 / 63.0);
+	return floor(min(r, 63.0) * 255.0 / 63.0 + 0.004);	// (the GPU's 1/63 lands a hair under: xsdk docs/HARDWARE.md, "rcp")
 }
 
 float mod5(float x, float y)
@@ -65,7 +65,7 @@ void main()
 	vec4 tt = floor(textureLod(u_tex, (vec2(x, y) + 0.5) / pc.tsz.xy, 0.0) * 255.0 + 0.5);
 	vec4 tc = pc.cap.w > 0.5 ? tcap : tt;
 	float ta = floor(tc.a / 8.0);
-	vec3 decal = floor((tc.rgb * ta + col3 * (31.0 - ta)) / 31.0);
+	vec3 decal = floor((tc.rgb * ta + col3 * (31.0 - ta)) / 31.0 + 0.004);
 	vec3 modu = vec3(mod6(tc.r, col3.r), mod6(tc.g, col3.g), mod6(tc.b, col3.b));
 	bool textured = pc.a.z > 0.5 && pc.a.z < 1.5;
 	bool isdecal = pc.a.x > 0.5 && pc.a.x < 1.5;
