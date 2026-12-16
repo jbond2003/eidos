@@ -1814,11 +1814,24 @@ static void pack_uniforms(const ShaderDef *d, const u8 *u, u32 n, float *out, XT
     }
 }
 
+/* What the last draw set, so a draw sends the GPU only what changed: constants written between two draws make the
+ * second wait for the first (xsdk docs/HARDWARE.md, "Constants between draws"), and a part of a draw costs the CPU
+ * 25 to 50 ns a word.  It holds while the shaders stay set: a pipeline change, a pass's start, a clear, a copy or
+ * a resolve (g_p.shaders_set = 0) sends everything again. */
+static struct {
+    float vc[256 * 4], fc[256 * 4], blendc[4], base;
+    u32 vn, fn;             /* floats held in vc and fc */
+    int has_base, has_blendc, has_ds;
+    u32 stencil_ref;
+    const void *tex[8], *smp[8];
+} g_set;
+
 static int prepare(u32 first_vertex)
 {
     XPipe *p = g_p.pipe;
     float c[256 * 4];
     XsdkDepthStencilState ds;
+    int all = 0;
     u32 i;
 
     if (!g_p.ok || p == NULL || !p->ok) {
@@ -1830,18 +1843,32 @@ static int prepare(u32 first_vertex)
         xsdk_built_shader_set_literals(p->vdef->built);
         xsdk_built_shader_set_literals(p->fdef->built);
         g_p.shaders_set = 1;
+        all = 1;
+        memset(&g_set, 0, sizeof g_set);
     }
     if (p->vdef->push_regs > 0) {
+        const u32 n = (u32)p->vdef->push_regs * 4u;
+
         pack_uniforms(p->vdef, g_vu, g_vu_n, c, NULL);
-        xsdk_gpu_set_vertex_constants((u32)p->vdef->push, c, (u32)p->vdef->push_regs);
+        if (g_set.vn != n || memcmp(g_set.vc, c, n * sizeof(float)) != 0) {
+            xsdk_gpu_set_vertex_constants((u32)p->vdef->push, c, (u32)p->vdef->push_regs);
+            memcpy(g_set.vc, c, n * sizeof(float));
+            g_set.vn = n;
+        }
     }
     if (p->vdef->vertex_base >= 0) {
         float b = (float)first_vertex;
         const float base[4] = { b, b, b, b };
 
-        xsdk_gpu_set_vertex_constants((u32)p->vdef->vertex_base, base, 1);
+        if (!g_set.has_base || g_set.base != b) {
+            xsdk_gpu_set_vertex_constants((u32)p->vdef->vertex_base, base, 1);
+            g_set.has_base = 1;
+            g_set.base = b;
+        }
     }
     if (p->fdef->push_regs > 0) {
+        const u32 n = (u32)p->fdef->push_regs * 4u;
+
         pack_uniforms(p->fdef, g_fu, g_fu_n, c, g_p.tex);
         if (p->fdef->built == &present_frag) {
             /* a screen picture's size and the size it is shown at: a picture
@@ -1855,30 +1882,50 @@ static int prepare(u32 first_vertex)
                 xsdk_log_write("eidos360: GPU: a %.0fx%.0f picture shown at %.0fx%.0f", c[0], c[1], c[2], c[3]);
             }
         }
-        xsdk_gpu_set_pixel_constants((u32)p->fdef->push, c, (u32)p->fdef->push_regs);
+        if (g_set.fn != n || memcmp(g_set.fc, c, n * sizeof(float)) != 0) {
+            xsdk_gpu_set_pixel_constants((u32)p->fdef->push, c, (u32)p->fdef->push_regs);
+            memcpy(g_set.fc, c, n * sizeof(float));
+            g_set.fn = n;
+        }
     }
-    xsdk_gpu_set_blends(p->blend, p->ntargets < g_p.n ? p->ntargets : g_p.n);
-    if (p->uses_constant) {
+    if (all) {
+        /* (the pipeline's own, and the pass's count of targets) */
+        xsdk_gpu_set_blends(p->blend, p->ntargets < g_p.n ? p->ntargets : g_p.n);
+        xsdk_gpu_set_raster(&p->raster);
+    }
+    if (p->uses_constant && (!g_set.has_blendc || memcmp(g_set.blendc, g_p.blendc, sizeof g_set.blendc) != 0)) {
         xsdk_gpu_set_blend_constants(g_p.blendc);
+        memcpy(g_set.blendc, g_p.blendc, sizeof g_set.blendc);
+        g_set.has_blendc = 1;
     }
     if (p->has_ds && g_p.ds != NULL) {
-        XsdkDepthStencil d = p->ds;
+        if (g_set.has_ds != 1 || g_set.stencil_ref != g_p.stencil_ref) {
+            XsdkDepthStencil d = p->ds;
 
-        d.stencil_reference = (u8)g_p.stencil_ref;
-        d.back.reference = (u8)g_p.stencil_ref;
-        xsdk_gpu_depth_stencil_state(&ds, &d);
-        xsdk_gpu_set_depth_stencil(&ds);
-    } else {
+            d.stencil_reference = (u8)g_p.stencil_ref;
+            d.back.reference = (u8)g_p.stencil_ref;
+            xsdk_gpu_depth_stencil_state(&ds, &d);
+            xsdk_gpu_set_depth_stencil(&ds);
+            g_set.has_ds = 1;
+            g_set.stencil_ref = g_p.stencil_ref;
+        }
+    } else if (g_set.has_ds != 2) {
         xsdk_gpu_set_depth_stencil(&g_nodepth);
+        g_set.has_ds = 2;
     }
-    xsdk_gpu_set_raster(&p->raster);
     for (i = 0; i < 8; i++) {
         XTex *t = g_p.tex[i];
+        const XsdkSamplerState *smp;
 
         if (t == NULL || t->depth || t->swap) {
             continue;
         }
-        xsdk_gpu_set_texture(i, &t->copy[t->cur], g_p.smp[i] != NULL ? &g_p.smp[i]->state : &g_point);
+        smp = g_p.smp[i] != NULL ? &g_p.smp[i]->state : &g_point;
+        if (g_set.tex[i] != (const void *)&t->copy[t->cur] || g_set.smp[i] != (const void *)smp) {
+            xsdk_gpu_set_texture(i, &t->copy[t->cur], smp);
+            g_set.tex[i] = &t->copy[t->cur];
+            g_set.smp[i] = smp;
+        }
         t->used[t->cur] = g_serial;
     }
     return 0;
