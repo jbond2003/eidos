@@ -57,6 +57,9 @@ typedef struct SdlGpu {
     SDL_GPUGraphicsPipeline *p_present, *p_blur, *p_canvas, *p_comp3d, *p_world, *p_capture;
     SDL_GPUSampler *linear, *nearest;
     SgPic screen[2], canvas, panel;
+#ifdef EIDOS_XSDK_UI
+    int menu_w, menu_h;
+#endif
     SDL_GPUTexture *scene, *blur[2], *frozen;
     int scene_w, scene_h, blur_w, blur_h, blur1_w, blur1_h, frozen_w, frozen_h;
 

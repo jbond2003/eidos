@@ -106,10 +106,11 @@ static int stats_wanted(void)
     return always || said++ < 300;
 }
 static struct {
-    uint64_t last_start;
+    uint64_t last_end;
     uint64_t upload_now;                /* uploads since the last present */
-    uint64_t frame, game, upload, wait, draw;
-    unsigned n;
+    uint64_t frame, game, upload, wait, draw, finish;
+    uint64_t worst;
+    unsigned n, over_budget, long_frames;
 } g_st;
 
 static double ms(uint64_t ticks, unsigned n)
@@ -117,30 +118,37 @@ static double ms(uint64_t ticks, unsigned n)
     return n != 0 ? (double)ticks * 1000.0 / (double)SDL_GetPerformanceFrequency() / (double)n : 0.0;
 }
 
-static void stats(uint64_t start, uint64_t wait, uint64_t draw)
+static void stats(uint64_t begin, uint64_t acquired, uint64_t resolved, uint64_t end)
 {
-    if (g_st.last_start != 0) {
-        uint64_t frame = start - g_st.last_start;
+    if (g_st.last_end != 0) {
+        const uint64_t before = begin - g_st.last_end;
+        const uint64_t elapsed = end - g_st.last_end;
+        const uint64_t hz = SDL_GetPerformanceFrequency();
 
-        g_st.frame += frame;
-        g_st.game += frame > g_st.upload_now ? frame - g_st.upload_now : 0;
+        g_st.frame += elapsed;
+        if (elapsed > g_st.worst) g_st.worst = elapsed;
+        if (elapsed > hz / 60) g_st.over_budget++;
+        if (elapsed > hz / 40) g_st.long_frames++;
+        g_st.game += before > g_st.upload_now ? before - g_st.upload_now : 0;
         g_st.upload += g_st.upload_now;
-        g_st.wait += wait;
-        g_st.draw += draw;
+        g_st.wait += acquired - begin;
+        g_st.draw += resolved - acquired;
+        g_st.finish += end - resolved;
         if (++g_st.n == STAT_FRAMES && !stats_wanted()) {
             memset(&g_st.frame, 0, sizeof g_st - offsetof(__typeof__(g_st), frame));
         } else if (g_st.n == STAT_FRAMES) {
-            xsdk_log_write("frame: %u frames: %.1f ms a frame (%.1f fps): game %.1f, texture uploads %.1f, "
-                           "wait for buffer %.1f, GPU commands %.1f",
+            xsdk_log_write("frame: %u frames: %.1f ms a frame (%.1f fps): before present %.1f, software uploads %.1f, "
+                           "wait for buffer %.1f, final blit %.1f, present end %.1f, worst %.2f ms, over 1/60s %u, over 25ms %u",
                            g_st.n, ms(g_st.frame, g_st.n),
                            g_st.frame != 0 ? (double)SDL_GetPerformanceFrequency() * g_st.n / (double)g_st.frame : 0.0,
                            ms(g_st.game, g_st.n), ms(g_st.upload, g_st.n), ms(g_st.wait, g_st.n),
-                           ms(g_st.draw, g_st.n));
+                           ms(g_st.draw, g_st.n), ms(g_st.finish, g_st.n), ms(g_st.worst, 1),
+                           g_st.over_budget, g_st.long_frames);
             host_xsdk_gpu_report(g_st.n);
             memset(&g_st.frame, 0, sizeof g_st - offsetof(__typeof__(g_st), frame));
         }
     }
-    g_st.last_start = start;
+    g_st.last_end = end;
     g_st.upload_now = 0;
 }
 
@@ -224,12 +232,12 @@ int host_xsdk_frame_size(uint32_t *w, uint32_t *h)
     return 1;
 }
 
-/* A frame xsdk_sdlgpu.c presented: the same "frame:" line of timings (its
- * uploads, waits and GPU commands are in the game's part). */
-void host_xsdk_frame_presented(void)
+/* CPU wall times. Earlier GPU passes and uploads are part of "before
+ * present"; the gpu report breaks those down and overlaps this line. */
+void host_xsdk_frame_presented(uint64_t begin, uint64_t acquired, uint64_t resolved)
 {
     g_presents++;
-    stats(SDL_GetPerformanceCounter(), 0, 0);
+    stats(begin, acquired, resolved, SDL_GetPerformanceCounter());
 }
 
 void host_xsdk_video_close(void)
@@ -573,6 +581,7 @@ void host_xsdk_present(void)
     }
     /* the frame into the front buffer, then eDRAM cleared for the next */
     xsdk_gpu_resolve(address, g.w, g.h, g.clear_argb);
+    t2 = SDL_GetPerformanceCounter();
     xsdk_present_end();
     fence = xsdk_gpu_fence();
     for (i = 0; i < g.quads; i++) {
@@ -591,6 +600,5 @@ void host_xsdk_present(void)
     }
     g.quads = 0;
     g_presents++;
-    t2 = SDL_GetPerformanceCounter();
-    stats(start, t1 - start, t2 - t1);
+    stats(start, t1, t2, SDL_GetPerformanceCounter());
 }

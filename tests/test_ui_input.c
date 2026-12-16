@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "kit.h"
+#include "menu_batch.h"
 #include "ui.h"
 #include "port.h"
 #include "port_test.h"
@@ -291,6 +292,7 @@ static void clear_tap(void)
     g_press = 0;
 }
 
+static int batch_test;
 static int run_recipe(int idx, int w, int h, int k, const char *out, EidosUiCanvas *cv)
 {
     EidosUiCtx ctx = { 0 };
@@ -307,7 +309,15 @@ static int run_recipe(int idx, int w, int h, int k, const char *out, EidosUiCanv
     }
     in.win_w = w * k;
     in.win_h = h * k;
+    if (batch_test) menu_begin(cv);
     r->run(&ctx, &view, &in);
+    if (batch_test) {
+        menu_finish(0);
+        printf("keyboard %dx%d: %u GPU rectangles, CPU base %d\n",
+               w, h, menu_picture()->count, !menu_picture()->blank);
+        if (w == 640 && h == 360 && !menu_picture()->blank) return 0;
+        if (!menu_restore(cv->rgba, w, h) || menu_restore(cv->rgba, w, h)) return 0;
+    }
     if (out != NULL) {
         FILE *f = fopen(out, "wb");
         int x, y, rowb = ((w * 3 + 3) / 4) * 4;
@@ -401,18 +411,24 @@ static int taps_seen(int idx, int w, int h, int k, int tx, int ty)
 static int test_name(const char *outdir)
 {
     EidosUiCanvas cv;
-    int sizes[3][2] = { { 426, 240 }, { 320, 240 }, { 480, 270 } };
+    int sizes[4][2] = { { 426, 240 }, { 320, 240 }, { 480, 270 }, { 640, 360 } };
     int s, page;
     char path[512];
 
     g_fail = 0;
     for (page = 0; page < 4; page++) {
-        for (s = 0; s < 3; s++) {
+        for (s = 0; s < 4; s++) {
+            EidosUiCanvas replayed;
             name_build(1, 498, page, 0);
             snprintf(path, sizeof(path), "%s/name_p%d_%dx%d.bmp", outdir != NULL ? outdir : ".", page,
                      sizes[s][0], sizes[s][1]);
             CHECK(run_recipe(0, sizes[s][0], sizes[s][1], 1, outdir != NULL ? path : NULL, &cv) == 1,
                   "name entry matches");
+            batch_test = 1;
+            CHECK(run_recipe(0, sizes[s][0], sizes[s][1], 1, NULL, &replayed), "keyboard emits a batch");
+            batch_test = 0;
+            CHECK(memcmp(cv.rgba, replayed.rgba, (size_t)cv.w * cv.h * 4) == 0, "batch replay matches canvas");
+            free(replayed.rgba);
             free(cv.rgba);
         }
     }
@@ -471,6 +487,9 @@ static int test_name(const char *outdir)
         }
         g_keys = 0;
     }
+    w32(g_proc, 0x08, 3);
+    CHECK(ui_recipes_input[0]->match() == 0, "closing keyboard is no longer readable");
+    w32(g_proc, 0x08, 2);
     /* a scene that is not name entry does not match */
     game_set(70, g_nw);
     CHECK(ui_recipes_input[0]->match() == 0, "bag is not name entry");
@@ -503,6 +522,47 @@ static int test_xtrans(const char *outdir)
     return g_fail;
 }
 
+static int test_menu_batch(void)
+{
+    EidosUiCanvas cv = {0}, ref = {0};
+    EidosUiCtx c = {0}, cpu = {0};
+    static u8 image[80 * 60 * 4];
+    UiImage im = {80, 60, image};
+    g_fail = 0;
+    memset(image, 0x80, sizeof image);
+    ui_begin(&c, &cv, 160, 120, 1);
+    ui_begin(&cpu, &ref, 160, 120, 1);
+    menu_begin(&cv);
+    CHECK(menu_empty(), "transparent boot frame needs no pass");
+    ui_image(&c, -4, 2, &im, 1);
+    ui_image(&cpu, -4, 2, &im, 1);
+    ui_fill(&c, -2, 28, 12, 100, 0xa53771, 144);
+    ui_fill(&cpu, -2, 28, 12, 100, 0xa53771, 144);
+    menu_finish(0);
+    CHECK(menu_picture()->rows == 62 && menu_picture()->count == 1, "logo only dirties its rows");
+    /* Restoring a transition writes a separate history buffer, never the base. */
+    u8 *history = malloc(160 * 120 * 4);
+    memcpy(history, cv.rgba, 160 * 120 * 4);
+    CHECK(menu_restore(history, 160, 120), "overlay restored for fade");
+    CHECK(!memcmp(history, ref.rgba, 160 * 120 * 4), "image and overlay retain order");
+    ui_begin(&c, &cv, 160, 120, 1);
+    ui_begin(&cpu, &ref, 160, 120, 1);
+    CHECK(!memcmp(cv.rgba, ref.rgba, 160 * 120 * 4), "no old image after sparse clear");
+    menu_begin(&cv);
+    for (int i = 0; i < MENU_CAPACITY + 3; i++) {
+        ui_pixel(&c, i % 160, i / 160, i & 1 ? 0xff0000 : 0x00ff00, 175);
+        ui_pixel(&cpu, i % 160, i / 160, i & 1 ? 0xff0000 : 0x00ff00, 175);
+    }
+    menu_finish(0);
+    CHECK(!menu_picture()->blank && menu_picture()->count == 3, "batch overflow preserves prefix");
+    menu_restore(cv.rgba, 160, 120);
+    CHECK(!memcmp(cv.rgba, ref.rgba, 160 * 120 * 4), "overflow replay matches reference");
+    free(history);
+    free(cv.rgba);
+    free(ref.rgba);
+    return g_fail;
+}
+
 int main(int argc, char **argv)
 {
     const char *out = getenv("UI_INPUT_OUT");
@@ -512,6 +572,7 @@ int main(int argc, char **argv)
     bw_ds_reset();
     rc |= test_name(out);
     rc |= test_xtrans(out);
+    rc |= test_menu_batch();
     if (rc == 0) {
         printf("test_ui_input: ok\n");
     }

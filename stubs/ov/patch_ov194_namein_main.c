@@ -39,6 +39,16 @@ unsigned NAMEIN_GRAPHIC_GetCallbackState(struct NameinGraphicCallback *callback)
 #define NW_CALLBACK  0x2A0
 #define NW_PRINTSYS  0x2B4
 
+/* The DS record only guarantees four-byte alignment, even in host tests. */
+static void *namein_pointer(const u8 *field)
+{
+    void *value;
+    unsigned i;
+    for (i = 0; i < sizeof value; ++i)
+        ((u8 *)&value)[i] = field[i];
+    return value;
+}
+
 int NAMEIN_GRAPHIC_Main(int a, int b, int c, u8 *p)
 {
     (void)a;
@@ -46,10 +56,12 @@ int NAMEIN_GRAPHIC_Main(int a, int b, int c, u8 *p)
     (void)c;
     bw_ui_namein_seen(p);
     NAMEIN_GRAPHIC_RunCallback((struct NameinGraphicCallback *)(p + NW_CALLBACK));
-    NAMEIN_GRAPHIC_DrawDisplay(*(u8 **)(p + NW_DISPLAY));
-    PRINTSYS_QUE_Main(*(struct PrintQueue **)(p + NW_PRINTSYS));
+    NAMEIN_GRAPHIC_DrawDisplay(namein_pointer(p + NW_DISPLAY));
+    PRINTSYS_QUE_Main(namein_pointer(p + NW_PRINTSYS));
     NAMEIN_GRAPHIC_FlushIconOam(p + NW_ICON);
     if (NAMEIN_GRAPHIC_GetCallbackState((struct NameinGraphicCallback *)(p + NW_CALLBACK))) {
+        /* The next proc step frees the grid and work before the UI cache expires. */
+        bw_ui_namein_seen(0);
         return 1;
     }
     return 0;

@@ -57,6 +57,7 @@
 
 #include "assets.h"
 #include "kit.h"
+#include "menu_batch.h"
 #include "theme.h"
 #include "padglyph.h"
 #include "type_icons.h"
@@ -81,6 +82,11 @@ const UiTheme UI_THEME_OPTIONS = { UI_CYAN,   UI_CYAN2, UI_BODY2, UI_EDGE };
 /* The context and the primitives                                      */
 /* ------------------------------------------------------------------ */
 
+#ifdef EIDOS_XSDK_UI
+static EidosUiCanvas *last_canvas;
+static int last_rows;
+#endif
+
 void ui_begin(EidosUiCtx *c, EidosUiCanvas *canvas, int w, int h, int k)
 {
     size_t need;
@@ -96,6 +102,12 @@ void ui_begin(EidosUiCtx *c, EidosUiCanvas *canvas, int w, int h, int k)
         h = 1;
     }
     need = (size_t)w * (size_t)h * 4;
+#ifdef EIDOS_XSDK_UI
+    size_t clear_bytes = need;
+    if (canvas == last_canvas && canvas->w == w && canvas->h == h && canvas->rgba)
+        clear_bytes = (size_t)w * last_rows * 4;
+    last_canvas = NULL;
+#endif
     if (canvas->rgba == NULL || canvas->w != w || canvas->h != h) {
         u8 *p = (u8 *)realloc(canvas->rgba, need);
         if (p == NULL) {
@@ -110,7 +122,11 @@ void ui_begin(EidosUiCtx *c, EidosUiCanvas *canvas, int w, int h, int k)
         canvas->h = h;
     }
     canvas->k = k;
+#ifdef EIDOS_XSDK_UI
+    memset(canvas->rgba, 0, clear_bytes);
+#else
     memset(canvas->rgba, 0, need);
+#endif
     canvas->generation++;
     c->canvas = canvas;
     c->ox = 0;
@@ -265,8 +281,114 @@ static void blend_run(u8 *d, int n, u32 rgb, int a)
 }
 
 /* Blend one colour over a canvas pixel. */
+#ifdef EIDOS_XSDK_UI
+/* Keep last frame's list alongside the CPU base so a transition can
+ * reconstruct it on demand without a GPU readback. */
+static MenuBatch lists[2];
+static unsigned slot;
+static EidosUiCanvas *recording;
+static const MenuBatch *picture;
+
+static void replay(const MenuBatch *b, u8 *pixels, int width, int height)
+{
+    unsigned i;
+    for (i = 0; i < b->count; ++i) {
+        MenuRect r = b->rect[i];
+        int x = r.xy & 65535, y = r.xy >> 16, right = r.end & 65535, bottom = r.end >> 16;
+        if (right > width || bottom > height) continue;
+        for (; y < bottom; ++y)
+            blend_run(pixels + ((size_t)y * width + x) * 4, right - x, r.rgba >> 8, r.rgba & 255);
+    }
+}
+
+void menu_begin(EidosUiCanvas *cv)
+{
+    recording = cv;
+    lists[slot].count = 0;
+    lists[slot].blank = cv != NULL;
+    lists[slot].rows = 0;
+    picture = NULL;
+}
+
+void menu_flush(void)
+{
+    if (!recording) return;
+    replay(&lists[slot], recording->rgba, recording->w, recording->h);
+    lists[slot].rows = recording->h;
+    lists[slot].count = 0;
+    lists[slot].blank = 0;
+}
+
+void menu_stop(void)
+{
+    menu_flush();
+    recording = NULL;
+}
+
+int menu_empty(void)
+{
+    return recording && lists[slot].blank && !lists[slot].count;
+}
+
+void menu_finish(int black)
+{
+    if (recording && black) {
+        lists[slot].blank = 0;
+        lists[slot].rows = recording->h;
+    }
+    last_canvas = recording;
+    last_rows = lists[slot].rows;
+    picture = recording ? &lists[slot] : NULL;
+    recording = NULL;
+    slot ^= 1;
+}
+
+const MenuBatch *menu_picture(void) { return picture; }
+
+int menu_restore(u8 *pixels, int width, int height)
+{
+    MenuBatch *b = &lists[slot ^ 1];
+    if (!b->count || !pixels) return 0;
+    replay(b, pixels, width, height);
+    b->count = 0;
+    return 1;
+}
+
+static int record_rect(EidosUiCanvas *cv, int x, int y, int right, int bottom, u32 rgb, int alpha)
+{
+    MenuBatch *b = &lists[slot];
+    MenuRect *r;
+    u32 color;
+    if (recording != cv) return 0;
+    if (alpha <= 0 || x >= right || y >= bottom) return 1;
+    color = (rgb << 8) | (alpha > 255 ? 255u : (u32)alpha);
+    if (b->count) {
+        r = &b->rect[b->count - 1];
+        if (r->rgba == color && (int)(r->xy & 65535) == x && (int)(r->end & 65535) == right &&
+            (int)(r->end >> 16) == y) {
+            r->end = (u32)right | ((u32)bottom << 16);
+            return 1;
+        }
+        if (r->rgba == color && (int)(r->xy >> 16) == y && (int)(r->end >> 16) == bottom &&
+            (int)(r->end & 65535) == x) {
+            r->end = (u32)right | ((u32)bottom << 16);
+            return 1;
+        }
+    }
+    if (b->count == MENU_CAPACITY) menu_flush();
+    r = &b->rect[b->count++];
+    r->xy = (u32)x | ((u32)y << 16);
+    r->end = (u32)right | ((u32)bottom << 16);
+    r->rgba = color;
+    return 1;
+}
+#else
+#define record_rect(...) 0
+#endif
+
 static void blend_at(EidosUiCanvas *cv, int px, int py, u32 rgb, int a)
 {
+    if (record_rect(cv, px, py, px + 1, py + 1, rgb, a)) return;
     blend_run(cv->rgba + ((size_t)py * (size_t)cv->w + (size_t)px) * 4, 1, rgb, a);
 }
 
@@ -311,6 +433,7 @@ void ui_fill(EidosUiCtx *c, int x, int y, int w, int h, u32 rgb, int a)
     if (x0 >= x1 || y0 >= y1 || a <= 0) {
         return;
     }
+    if (record_rect(c->canvas, x0, y0, x1, y1, rgb, a)) return;
     if (a >= 255) {
         /* opaque: the first row's pixels written, every other row copied
          * from it (what blend_at writes for a = 255) */
@@ -475,6 +598,7 @@ static void span(EidosUiCtx *c, int x0, int x1, int y, u32 rgb, int a)
     if (px0 < 0) px0 = 0;
     if (px1 > c->canvas->w) px1 = c->canvas->w;
     if (px0 < px1) {
+        if (record_rect(c->canvas, px0, py, px1, py + 1, rgb, a)) return;
         blend_run(c->canvas->rgba + ((size_t)py * (size_t)c->canvas->w + (size_t)px0) * 4u, px1 - px0, rgb, a);
     }
 }
@@ -537,6 +661,9 @@ void ui_blit_screen(EidosUiCtx *c, int x, int y, const u8 *screen,
     static int stack[256 * 192];
     const u8 *bg;
     int xx, yy, dx, dy, sp = 0;
+#ifdef EIDOS_XSDK_UI
+    if (recording == c->canvas) menu_flush();
+#endif
 
     if (screen == NULL || w <= 0 || h <= 0 || sx < 0 || sy < 0 ||
         sx + w > 256 || sy + h > 192) {
@@ -639,6 +766,18 @@ void ui_image(EidosUiCtx *c, int x, int y, const UiImage *im, int k)
     if (im == NULL || im->rgba == NULL) {
         return;
     }
+#ifdef EIDOS_XSDK_UI
+    /* Dense pictures are cheaper as a texture than as thousands of quads. */
+    if (recording == c->canvas && (size_t)im->w * im->h > 4096) {
+        /* The title logo is often the only raster image. The rows below
+         * it need neither a clear nor a comparison on the next frame. */
+        if (lists[slot].count) menu_flush();
+        int end = c->oy + y + im->h * (k > 0 ? k : 1);
+        if (end > recording->h) end = recording->h;
+        if (end > lists[slot].rows) lists[slot].rows = end;
+        lists[slot].blank = 0;
+    }
+#endif
     if (k < 1) {
         k = 1;
     }
@@ -664,6 +803,13 @@ void ui_image(EidosUiCtx *c, int x, int y, const UiImage *im, int k)
                 continue;
             }
             rgb = ((u32)p[0] << 16) | ((u32)p[1] << 8) | p[2];
+#ifdef EIDOS_XSDK_UI
+            if (recording == c->canvas && (size_t)im->w * im->h <= 4096) {
+                int top = c->oy + y + yy * k, bottom = top + k;
+                record_rect(c->canvas, x0, top < cy0 ? cy0 : top, x1, bottom > cy1 ? cy1 : bottom, rgb, p[3]);
+                continue;
+            }
+#endif
             for (dy = 0; dy < k; dy++) {
                 int py = c->oy + y + yy * k + dy;
                 u8 *d;
@@ -990,8 +1136,10 @@ static void panel_split(EidosUiCtx *c, int x, int y, int w, int h, int cut,
 
                     if (sx < x0) sx = x0;
                     if (sx > x1) sx = x1;
-                    blend_run(row + (size_t)x0 * 4u, sx - x0, fill, a);
-                    blend_run(row + (size_t)sx * 4u, x1 - sx, split_rgb, a);
+                    if (!record_rect(c->canvas, x0, py, sx, py + 1, fill, a))
+                        blend_run(row + (size_t)x0 * 4u, sx - x0, fill, a);
+                    if (!record_rect(c->canvas, sx, py, x1, py + 1, split_rgb, a))
+                        blend_run(row + (size_t)sx * 4u, x1 - sx, split_rgb, a);
                 }
             }
         }

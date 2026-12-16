@@ -102,17 +102,24 @@ static int proc_overlay(void *proc)
     return proc != NULL ? (int)rd32(proc, 0x04) : -1;
 }
 
+#define OV_NAMEIN 194
+#define OV_CTVT   172
+#define OV_START  88
+
 static void *proc_work(void *proc, int overlay)
 {
-    if (proc == NULL || proc_overlay(proc) != overlay || (int)rd32(proc, 0x08) < 2) {
+    int seq;
+    if (proc == NULL || proc_overlay(proc) != overlay) {
+        return NULL;
+    }
+    /* Never rediscover a closing keyboard via a proc stack after its
+     * main callback has cleared the cached pointer. Phase 3 is teardown. */
+    seq = (int)rd32(proc, 0x08);
+    if (seq < 2 || (overlay == OV_NAMEIN && seq != 2)) {
         return NULL;
     }
     return rdp(proc, 0x14);
 }
-
-#define OV_NAMEIN 194
-#define OV_CTVT   172
-#define OV_START  88
 
 static void *game_proc_top(void)
 {

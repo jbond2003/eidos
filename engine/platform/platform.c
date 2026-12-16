@@ -28,6 +28,7 @@
 #include "prof.h"
 #include "settings.h"
 #include "ui.h"
+#include "../ui/menu_batch.h"
 
 #define MAX_PADS 8
 
@@ -2851,6 +2852,9 @@ void eidos_platform_set_ui_canvas(EidosPlatform *p, const struct EidosUiCanvas *
         p->ui_ck = c->k;
         p->ui_canvas = c;
         eidos_gpu_one_canvas(p->gl, up, c->w, c->h, &r);
+#ifdef EIDOS_XSDK_UI
+        if (menu_picture() && menu_picture()->blank) p->ui_gen_ok = 0;
+#endif
     }
 }
 

@@ -28,6 +28,7 @@
 
 #include "ui.h"
 #include "kit.h"
+#include "menu_batch.h"
 #include "popup.h"
 
 int eidos_ui_battle_right_free_y(void);     /* recipe_battle.c */
@@ -589,6 +590,18 @@ int eidos_ui_wheel(EidosUiRect r)
 
 static u8 *g_prev;               /* the last frame's canvas               */
 static int g_prev_w, g_prev_h;
+#ifdef EIDOS_XSDK_UI
+extern int EidosMenuReady(void);
+static int previous_changed;
+static void restore_previous(void)
+{
+    if (menu_restore(g_prev, g_prev_w, g_prev_h)) previous_changed = 1;
+}
+#else
+#define restore_previous() ((void)0)
+#define menu_stop() ((void)0)
+#define menu_empty() 0
+#endif
 static u8 *g_fade_from;          /* the old scene's last picture          */
 static u8 *g_before;             /* the scene before this one, its last
                                     picture: what an app goes back to       */
@@ -736,6 +749,7 @@ static int leave_picture(EidosUiView *view)
             g_before_shown = 1;
             fade_start();
         }
+        menu_stop();
         memcpy(g_canvas.rgba, g_before, (size_t)g_canvas.w * (size_t)g_canvas.h * 4);
         view->blur = 0;
         return 1;
@@ -777,6 +791,8 @@ int eidos_ui_holding(void)
 
 void eidos_ui_hold_canvas(void)
 {
+    menu_stop();
+    restore_previous();
     if (g_prev != NULL && g_prev_w == g_canvas.w && g_prev_h == g_canvas.h) {
         memcpy(g_canvas.rgba, g_prev, (size_t)g_prev_w * (size_t)g_prev_h * 4);
     }
@@ -997,7 +1013,8 @@ static void leave_check(EidosUiView *view)
          * the world's own screen counts. */
         u32 d = view->mode == EIDOS_VIEW_WORLD ? (u32)view->dark : (dark > 16u ? 16u : dark);
 
-        if (d > 0u) {
+        if (d > 0u && !menu_empty()) {
+            menu_stop();
             u8 *p = g_canvas.rgba, *end = p + (size_t)g_canvas.w * (size_t)g_canvas.h * 4;
             u32 k = 16u - d;
 
@@ -4109,6 +4126,7 @@ static void history_step(const void *r)
 {
     int i;
 
+    restore_previous();
     for (i = 0; i < g_nhist && g_hist[i].scene != r; i++) {
     }
     if (i < g_nhist) {
@@ -4144,6 +4162,7 @@ static void fade_start(void)
 {
     size_t n;
 
+    restore_previous();
     if (g_prev == NULL || g_prev_w <= 0) {
         return;
     }
@@ -4195,6 +4214,7 @@ static void fade_apply(EidosUiCanvas *cv)
     if (g_fade_left <= 0) {
         return;
     }
+    menu_stop();
     t = ease(g_fade_left, FADE_FRAMES);
     slide = SLIDE_PIXELS * (256 - t) / 256;
     if (slide > 0) {
@@ -4276,6 +4296,7 @@ static void keep_prev(EidosUiCanvas *cv)
     static u32 shown_gen;
     static int shown_ok;
     size_t n = (size_t)cv->w * (size_t)cv->h * 4;
+    size_t compare_rows = cv->h;
 
     if (g_prev == NULL || g_prev_w != cv->w || g_prev_h != cv->h) {
         free(g_prev);
@@ -4288,11 +4309,23 @@ static void keep_prev(EidosUiCanvas *cv)
     if (g_prev == NULL) {
         return;
     }
+#ifdef EIDOS_XSDK_UI
+    {
+        static size_t prev_rows;
+        const MenuBatch *b = menu_picture();
+        size_t rows = b ? (size_t)b->rows : (size_t)cv->h;
+        if (previous_changed) shown_ok = 0;
+        previous_changed = 0;
+        if (shown_ok && prev_rows <= (size_t)cv->h)
+            compare_rows = rows > prev_rows ? rows : prev_rows;
+        prev_rows = rows;
+    }
+#endif
     if (shown_ok) {
         /* The first and the last rows that differ: the rows around them
          * are the same in both, so only the band between is copied (most
          * frames change a small part of the interface). */
-        size_t row = (size_t)cv->w * 4, first, last, h = (size_t)cv->h;
+        size_t row = (size_t)cv->w * 4, first, last, h = compare_rows;
 
         for (first = 0; first < h && memcmp(g_prev + first * row, cv->rgba + first * row, row) == 0; first++) {
         }
@@ -4722,6 +4755,7 @@ void eidos_ui_frame(const EidosUiFrame *in, EidosUiView *view,
     }
     /* the pictures kept from earlier frames, at this canvas's size (the
      * scale changed with the scene): the crossfades still find them */
+    if (g_prev_w != w || g_prev_h != h || !r) restore_previous();
     refit(&g_prev, &g_prev_w, &g_prev_h, w, h);
     refit(&g_fade_from, &g_fade_w, &g_fade_h, w, h);
     if (r != g_last) {
@@ -4747,6 +4781,9 @@ void eidos_ui_frame(const EidosUiFrame *in, EidosUiView *view,
             UI_SetInputMode(0);
         }
     }
+#ifdef EIDOS_XSDK_UI
+    menu_begin(NULL);
+#endif
     if (r != NULL) {
         g_scene = r->name;
         /* the phone's controller: on or off for the battle and the rest apart */
@@ -4786,6 +4823,13 @@ void eidos_ui_frame(const EidosUiFrame *in, EidosUiView *view,
             fprintf(stderr, "eidos: ui trace %u run %s\n", (unsigned)in->frame, r->name);
             fflush(stderr);
         }
+#ifdef EIDOS_XSDK_UI
+        /* The battle UI and adaptive text themes sample the current canvas. */
+        if (!g_fade_left && !g_holding && !eidos_ui_touchpad_on() && g_canvas.rgba &&
+            !strncmp(ui_theme_active()->id, "kosmos", 7) && strncmp(r->name, "battle", 6) &&
+            !ui_getenv("EIDOS_360_CPU_UI") && EidosMenuReady())
+            menu_begin(&g_canvas);
+#endif
         r->run(&g_ctx, view, &f);
         try_overlay(&g_ctx);
         save_failing_notice(&g_ctx);
@@ -4817,6 +4861,7 @@ void eidos_ui_frame(const EidosUiFrame *in, EidosUiView *view,
         if (ui_getenv("EIDOS_UI_BARE") != NULL) {
             /* For mock-ups only: the world alone, no interface and none of
              * the game's 2D, as a background to draw designs over. */
+            menu_stop();
             memset(g_canvas.rgba, 0, (size_t)g_canvas.w * (size_t)g_canvas.h * 4);
             view->hide_2d = 1;
         }
@@ -4950,6 +4995,10 @@ void eidos_ui_frame(const EidosUiFrame *in, EidosUiView *view,
     try_frame(&g_ctx);
     ring_apply(&g_ctx);
     fade_apply(&g_canvas);
+#ifdef EIDOS_XSDK_UI
+    if (eidos_ui_touchpad_on()) menu_stop();
+    menu_finish(view->black_world);
+#endif
     if (view->black_world) {
         black_under(&g_canvas);
     }

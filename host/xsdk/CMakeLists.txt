@@ -70,6 +70,7 @@ target_link_libraries(eidos360 PRIVATE ${SDL3_XENON}/build-xsdk/libSDL3.a)
 # The GPU's picture of the game's screens (xsdk_video.c) and the GLSL ports of eidos's SDL3 GPU shaders
 # (xsdk_sdlgpu.c): writes eidos360_shaders.h.
 xsdk_add_shaders(eidos360 screen.vert screen.frag
+    shaders/menu.vert shaders/menu.frag
     shaders/present.vert shaders/present.frag shaders/blur.frag shaders/canvas.frag shaders/capture.frag
     shaders/comp3d.frag shaders/world.frag shaders/g3d.vert shaders/g3d.frag shaders/clear.vert shaders/clear.frag
     shaders/edge.vert shaders/edge.frag shaders/fog.frag shaders/depthclear.frag)

@@ -43,6 +43,10 @@ def main():
     match._REGION_CACHE["regions"] = match.load_regions(layout, extract, overlays=True)
     for n in todo:
         addr, size, region = gendata.SPECS[n]
+        # The NITRO build strips this asm body and links sdk/asm/data_0272EB9C.c.
+        # A DS-only extraction can still supply all the ARM9 and overlay includes.
+        if n == "twl_0272EB9C" and not os.path.isfile(os.path.join(extract, "arm9i_dec.bin")):
+            continue
         print("aletheiagen.py: %s" % gendata.generate(n, addr, size, region,
                                                       os.path.join(out_dir, n + ".inc")))
 

@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include "plat_sdlgpu_int.h"
+#include "../ui/menu_batch.h"
 #include "shaders/shaders_gen.h"
 
 /* The sentinel colour the 2D screens are composed with in place of the 3D
@@ -779,6 +780,19 @@ static void draw_held(SdlGpu *s, SDL_GPUCommandBuffer *cmd, Target t)
 static void draw_canvas(SdlGpu *s, SDL_GPUCommandBuffer *cmd, Target t)
 {
     SDL_GPURenderPass *pass;
+#ifdef EIDOS_XSDK_UI
+    extern void EidosMenuDraw(const MenuRect *, unsigned, const SDL_Rect *, int, int);
+    const MenuBatch *b = menu_picture();
+    if (b && s->crect.w > 0 && s->crect.h > 0) {
+        if (b->blank && !b->count) return;
+        pass = begin(cmd, t, 0, 0, 0, 0);
+        if (!b->blank && s->canvas.tex && s->p_canvas)
+            quad(cmd, pass, s->p_canvas, s->canvas.tex, s->nearest, s->crect, t.w, t.h, NULL, 0);
+        if (b->count) EidosMenuDraw(b->rect, b->count, &s->crect, s->menu_w, s->menu_h);
+        SDL_EndGPURenderPass(pass);
+        return;
+    }
+#endif
 
     if (s->canvas.tex == NULL || s->crect.w <= 0 || s->crect.h <= 0 || s->p_canvas == NULL) {
         return;
@@ -991,6 +1005,11 @@ static void op_one_canvas(EidosGpu *g, const unsigned char *rgba, int w, int h,
         return;
     }
     s->crect = *rect;
+#ifdef EIDOS_XSDK_UI
+    s->menu_w = w;
+    s->menu_h = h;
+    if (menu_picture() && menu_picture()->blank) return;
+#endif
     sg_pic_set(s, &s->canvas, rgba, w, h);
 }
 

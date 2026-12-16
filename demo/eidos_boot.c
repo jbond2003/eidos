@@ -1425,6 +1425,16 @@ static void boot_last_layout_keep(int layout)
  * at the DS shape and must not be fed a widened projection.  Outside layout
  * ONE everything is as before: a fallback view, no canvas, scale 1:1.
  */
+static int boot_xbox_pacing(void)
+{
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *console = getenv("EIDOS_CONSOLE");
+        enabled = console && !strcmp(console, "Xbox 360") && !getenv("EIDOS_360_LEGACY_PACE");
+    }
+    return enabled;
+}
+
 static void boot_ui_frame(BootRun *run)
 {
     static int was_one = -1;
@@ -1545,6 +1555,16 @@ static void boot_ui_frame(BootRun *run)
 
         ui_lang_set(bw_lang_language());     /* the labels in the game's language */
         eidos_ui_frame(&in, &view, &canvas);
+        if (boot_xbox_pacing()) {
+            static const char *last_scene;
+            static unsigned reports;
+            const char *scene = eidos_ui_scene_name();
+            if (scene && scene != last_scene && reports < 100) {
+                fprintf(stderr, "eidos360: scene %s step %u\n", scene, (unsigned)in.frame);
+                last_scene = scene;
+                reports++;
+            }
+        }
         eidos_platform_text_mode(run->plat, eidos_ui_text_wanted());
         eidos_platform_set_view(run->plat, &view);
         eidos_platform_set_ui_canvas(run->plat, canvas);
@@ -1969,6 +1989,12 @@ static void boot_render(void *user, u8 *top, u8 *bottom)
         return;
     }
     boot_ui_frame(run);
+    /* On Xbox the previous step's backlog can be several display periods.
+     * Once a refresh has elapsed, draw this step even while catching up.
+     * Preserve the fast-forward decision and the game's simulation clock. */
+    if (run->lag_skip && boot_xbox_pacing() &&
+        eidos_platform_now_ns(run->plat) - run->ff_shown_ns >= 16666667ull)
+        run->lag_skip = 0;
     if (run->ff_skip || run->lag_skip) {
         return;     /* fast forward, or badly behind: this frame is not shown (boot_frame) */
     }
@@ -3260,7 +3286,7 @@ static void boot_frame(void *user)
         if (run->ff_skip) {
             run->skipped = 0;
         } else if (run->lag_skip
-                   || (eidos_platform_lag_frames(run->plat) >= 2u && run->skipped < 3u)) {
+                   || (!boot_xbox_pacing() && eidos_platform_lag_frames(run->plat) >= 2u && run->skipped < 3u)) {
             run->skipped++;
         } else {
             run->skipped = 0;

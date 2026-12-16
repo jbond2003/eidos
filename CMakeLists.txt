@@ -1347,6 +1347,10 @@ if(EIDOS_SDL_FOUND)
         ${CMAKE_CURRENT_SOURCE_DIR}/engine/avatar
     )
     target_link_libraries(eidos_platform PUBLIC eidos eidos_setup eidos_sdl3)
+    option(EIDOS_XSDK_UI "Batch the one-screen interface on the Xbox 360 GPU" OFF)
+    if(EIDOS_XSDK_UI)
+        target_compile_definitions(eidos_platform PRIVATE EIDOS_XSDK_UI=1)
+    endif()
     # The GPU presenter (plat_gl.c) calls the GL 1.1 core entry points directly.
     if(CMAKE_SYSTEM_NAME STREQUAL "WASI")
         # the wasm32 build: GL is the host's, like SDL3 (host/)
@@ -3715,7 +3719,13 @@ target_include_directories(test_ui_input PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/sdk ${CMAKE_CURRENT_SOURCE_DIR}/tests
     ${CMAKE_CURRENT_SOURCE_DIR}/engine/ui ${CMAKE_CURRENT_SOURCE_DIR}/engine/avatar)
 target_link_libraries(test_ui_input PRIVATE eidos)
+target_compile_definitions(test_ui_input PRIVATE EIDOS_XSDK_UI=1)
 add_test(NAME test_ui_input COMMAND test_ui_input ${BW_DATA_ROOT_ABS})
+
+add_executable(test_namein_lifetime tests/test_namein_lifetime.c
+    sdk/ui_text.c stubs/ov/patch_ov194_namein_main.c)
+target_include_directories(test_namein_lifetime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sdk)
+add_test(NAME test_namein_lifetime COMMAND test_namein_lifetime)
 
 # The PC boxes' program (engine/ui/pc_box.c, #78): the test includes its
 # source with stand-ins for the game's save, party and bag functions and the

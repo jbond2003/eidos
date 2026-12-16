@@ -51,6 +51,7 @@
 #include "host.h"
 #include "eidos360_shaders.h"
 #include "xsdk_host.h"
+#include "../../engine/ui/menu_batch.h"
 #include "../../engine/platform/shaders/shaders_gen.h"
 
 /* xsdk's pixel centres sit on whole coordinates (D3D9's; xsdk docs/scope/57-text-and-ui.md, "Pixel centres"), SDL
@@ -324,7 +325,7 @@ static struct {
     uint64_t wait_ns[W_KINDS];
     u32 waits[W_KINDS];
     uint64_t upload_ns, upload_bytes;
-    u32 draws, passes, banded, submits;
+    u32 draws, passes, banded, submits, menu_rects, menu_batches, direct;
 } g_st;
 static int g_why = W_OTHER;
 
@@ -357,10 +358,11 @@ void host_xsdk_gpu_report(unsigned frames)
                        (double)g_st.wait_ns[i] / 1e6 / frames, (double)g_st.waits[i] / frames);
     }
     snprintf(line + at, sizeof line - (size_t)at,
-             "; uploads %.2f ms %.0f KB; draws %.0f, passes %.1f (in bands %.1f), submits %.1f",
+             "; uploads %.2f ms %.0f KB; draws %.0f, passes %.1f (in bands %.1f), submits %.1f, menu %.1f batches %.0f rects, direct %u",
              (double)g_st.upload_ns / 1e6 / frames, (double)g_st.upload_bytes / 1024.0 / frames,
              (double)g_st.draws / frames, (double)g_st.passes / frames, (double)g_st.banded / frames,
-             (double)g_st.submits / frames);
+             (double)g_st.submits / frames, (double)g_st.menu_batches / frames, (double)g_st.menu_rects / frames,
+             (unsigned)g_st.direct);
     xsdk_log_write("%s", line);
     memset(&g_st, 0, sizeof g_st);
 }
@@ -1250,7 +1252,9 @@ void w2c_env_SDL_UploadToGPUTexture(struct w2c_env *e, u32 cp, u32 src, u32 dst,
     u32 x = F32(dst, WTextureRegion, x), y = F32(dst, WTextureRegion, y);
     u32 w = F32(dst, WTextureRegion, w), h = F32(dst, WTextureRegion, h);
     u32 bpp, row;
-    int c, whole = 0;
+    int c;
+    const u8 *from;
+    Uint64 t0;
 
     (void)e;
     (void)cp;
@@ -1261,35 +1265,42 @@ void w2c_env_SDL_UploadToGPUTexture(struct w2c_env *e, u32 cp, u32 src, u32 dst,
     if (ppr == 0) {
         ppr = w;
     }
-    row = ppr * bpp;
-    if (t->shadow == NULL && ppr == t->w && !(t->usage & SDL_GPU_TEXTUREUSAGE_COLOR_TARGET) && t->ncopies > 1) {
-        /* (a new texture's copies are zeroed, as this is; a target's pixels are the GPU's, so it has none) */
-        t->shadow = (u8 *)calloc((size_t)t->h, (size_t)row);
-    }
-    if (ppr != t->w && t->shadow != NULL) {
-        free(t->shadow);            /* (rows of another length: no whole picture to keep) */
-        t->shadow = NULL;
-    }
-    if (x != 0 || w != t->w || y + h > t->h || off + row * h > tb->size) {
+    if (x != 0 || w != t->w || !h || y >= t->h || h > t->h - y || ppr < w ||
+        off > tb->size || ppr > (tb->size - off) / h / bpp) {
         SAY_ONCE("eidos360: GPU: an upload of part of a row (%u,%u %ux%u of %ux%u) is not done", (unsigned)x,
                  (unsigned)y, (unsigned)w, (unsigned)h, (unsigned)t->w, (unsigned)t->h);
         return;
     }
-    if ((y == 0 && h == t->h) || cycle) {
+    row = ppr * bpp;
+    from = (const u8 *)host_ptr(tb->block + off, row * h);
+    if (ppr != t->w && t->shadow != NULL) {
+        free(t->shadow);
+        t->shadow = NULL;
+    }
+    if (h != t->h && !cycle && ppr == t->w && !(t->usage & SDL_GPU_TEXTUREUSAGE_COLOR_TARGET) &&
+        t->ncopies > 1 && !(serial_done(t->used[t->cur]) && t->used[t->cur] != g_serial)) {
+        /* Only a busy partial update needs a shadow. Full-frame pictures
+         * (including sg_pic_flush's UI canvas) never pay for a second copy.
+         * Only the CPU writes these textures, so seed from the current
+         * version even when the GPU is sampling it. */
+        t0 = SDL_GetTicksNS();
+        if (t->shadow == NULL) {
+            t->shadow = (u8 *)malloc((size_t)t->h * row);
+            if (t->shadow != NULL) {
+                xsdk_texture_download_rows(&t->copy[t->cur], 0, 0, t->h, t->shadow, row);
+            }
+        }
+        if (t->shadow != NULL) {
+            memcpy(t->shadow + (size_t)y * row, from, (size_t)row * h);
+            from = t->shadow;
+            y = 0;
+            h = t->h;
+        }
+        g_st.upload_ns += SDL_GetTicksNS() - t0;
+    }
+    if (h == t->h || cycle) {
         /* the whole texture, or the old texels may go: a copy no draw reads */
         c = writable_copy(t->used, t->ncopies, t->cur);
-    } else if (t->shadow != NULL && !(serial_done(t->used[t->cur]) && t->used[t->cur] != g_serial)) {
-        /* Part of the rows, and a draw the GPU has not finished still reads the copy they belong in (the
-         * interface's canvas, each frame: the wait for it was 3 to 9 ms a frame on the console).  The other copy
-         * takes the whole picture from the CPU's own instead: a megabyte is about a millisecond. */
-        const Uint64 t0 = SDL_GetTicksNS();
-
-        memcpy(t->shadow + (size_t)y * row, host_ptr(tb->block + off, row * h), (size_t)row * h);
-        c = writable_copy(t->used, t->ncopies, t->cur);
-        xsdk_texture_upload_rows(&t->copy[c], 0, 0, t->h, t->shadow, row);
-        g_st.upload_ns += SDL_GetTicksNS() - t0;
-        g_st.upload_bytes += (uint64_t)row * t->h;
-        whole = 1;
     } else {
         /* part of the rows: the rest must stay, so the same copy, once free */
         c = t->cur;
@@ -1297,17 +1308,13 @@ void w2c_env_SDL_UploadToGPUTexture(struct w2c_env *e, u32 cp, u32 src, u32 dst,
         wait_serial(t->used[c]);
         g_why = W_OTHER;
     }
-    if (!whole) {
-        const Uint64 t0 = SDL_GetTicksNS();
-        const u8 *from = (const u8 *)host_ptr(tb->block + off, row * h);
-
-        if (t->shadow != NULL) {
-            memcpy(t->shadow + (size_t)y * row, from, (size_t)row * h);
-        }
-        xsdk_texture_upload_rows(&t->copy[c], 0, y, h, from, row);
-        g_st.upload_ns += SDL_GetTicksNS() - t0;
-        g_st.upload_bytes += (uint64_t)row * h;
+    t0 = SDL_GetTicksNS();
+    if (t->shadow != NULL && from != t->shadow) {
+        memcpy(t->shadow + (size_t)y * row, from, (size_t)row * h);
     }
+    xsdk_texture_upload_rows(&t->copy[c], 0, y, h, from, row);
+    g_st.upload_ns += SDL_GetTicksNS() - t0;
+    g_st.upload_bytes += (uint64_t)row * h;
     xsdk_gpu_invalidate(t->copy[c].address, t->copy[c].size_bytes);
     t->cur = c;
     if (g_edram.tex == t) {
@@ -1957,6 +1964,112 @@ static int prepare(u32 first_vertex)
     return 0;
 }
 
+/* The canvas pass already holds the scene in eDRAM. One indexed draw adds
+ * all clipped rectangles in painter's order, with no intermediate resolve. */
+enum { MENU_BLOCKS = 3, MENU_BYTES = MENU_CAPACITY * 4 * 8 };
+static struct {
+    XsdkShader vs, ps;
+    XsdkBlendState blend;
+    volatile void *memory;
+    u32 address, used[MENU_BLOCKS];
+    int ready, current;
+} menu;
+
+u32 w2c_env_EidosMenuReady(struct w2c_env *e)
+{
+    static const XsdkVertexElement layout[] = {
+        { .usage = XSDK_USAGE_POSITION, .format = XSDK_VERTEX_USHORT2 },
+        { .usage = XSDK_USAGE_COLOR, .format = XSDK_VERTEX_UBYTE4N, .offset_bytes = 4 },
+    };
+    const XsdkBlend blend = {
+        .color_source = XSDK_BLEND_SRC_ALPHA, .color_dest = XSDK_BLEND_ONE_MINUS_SRC_ALPHA,
+        .color_op = XSDK_BLEND_OP_ADD, .alpha_source = XSDK_BLEND_ONE,
+        .alpha_dest = XSDK_BLEND_ONE_MINUS_SRC_ALPHA, .alpha_op = XSDK_BLEND_OP_ADD,
+        .write_mask = XSDK_WRITE_ALL
+    };
+    const u32 index_bytes = MENU_CHUNK * 6 * sizeof(uint16_t);
+    volatile uint16_t *indices;
+    (void)e;
+    if (g_ready <= 0) return 0;
+    if (menu.ready) return menu.ready > 0;
+    menu.ready = -1;
+    if (load(&menu.vs, &menu_vert)) return 0;
+    if (load(&menu.ps, &menu_frag)) {
+        xsdk_shader_free(&menu.vs);
+        return 0;
+    }
+    if (NT_SUCCESS(xsdk_shader_set_vertex_layout(&menu.vs, layout, 2, (const u32[]){8})))
+        menu.memory = xsdk_gpu_alloc(MENU_BLOCKS * MENU_BYTES + index_bytes);
+    if (!menu.memory) {
+        xsdk_shader_free(&menu.vs);
+        xsdk_shader_free(&menu.ps);
+        xsdk_log_write("eidos360: GPU menu unavailable, using CPU canvas");
+        return 0;
+    }
+    menu.address = xsdk_gpu_address(menu.memory);
+    indices = (volatile uint16_t *)((volatile u8 *)menu.memory + MENU_BLOCKS * MENU_BYTES);
+    for (u32 i = 0; i < MENU_CHUNK; ++i) {
+        const u32 v = i * 4;
+        *indices++ = v; *indices++ = v + 1; *indices++ = v + 2;
+        *indices++ = v + 2; *indices++ = v + 1; *indices++ = v + 3;
+    }
+    xsdk_gpu_invalidate(menu.address + MENU_BLOCKS * MENU_BYTES, index_bytes);
+    xsdk_gpu_blend_state(&menu.blend, &blend);
+    menu.ready = 1;
+    xsdk_log_write("eidos360: GPU menu batch ready");
+    return 1;
+}
+
+void w2c_env_EidosMenuDraw(struct w2c_env *e, u32 ptr, u32 count, u32 rect, u32 w, u32 h)
+{
+    (void)e;
+    if (!g_p.ok || menu.ready != 1 || count == 0 || count > MENU_CAPACITY || !w || !h) return;
+    const float transform[4] = {
+        2.f * (int32_t)host_ld32(rect + 8) / ((float)g_p.w * w),
+        -2.f * (int32_t)host_ld32(rect + 12) / ((float)g_p.h * h),
+        2.f * (int32_t)host_ld32(rect) / g_p.w - 1.f,
+        1.f - 2.f * (int32_t)host_ld32(rect + 4) / g_p.h
+    };
+    const u8 *in = host_ptr(ptr, count * 12);
+    int block = writable_copy(menu.used, MENU_BLOCKS, menu.current);
+    u32 address = menu.address + block * MENU_BYTES;
+    volatile u32 *out = (volatile u32 *)((volatile u8 *)menu.memory + block * MENU_BYTES);
+    for (u32 i = 0; i < count; ++i, in += 12) {
+        u32 a, b, color;
+        memcpy(&a, in, 4);
+        memcpy(&b, in + 4, 4);
+        memcpy(&color, in + 8, 4);
+        a = host_le32(a);
+        b = host_le32(b);
+        /* RGBA in a little-endian word is already ABGR on PowerPC,
+         * which is exactly the word Xenos fetches as UBYTE4N. */
+        *out++ = a; *out++ = color;
+        *out++ = (b & 65535u) | (a & 0xffff0000u); *out++ = color;
+        *out++ = (a & 65535u) | (b & 0xffff0000u); *out++ = color;
+        *out++ = b; *out++ = color;
+    }
+    xsdk_gpu_invalidate(address, count * 32);
+    xsdk_gpu_set_shaders(&menu.vs, &menu.ps);
+    xsdk_built_shader_set_literals(&menu_vert);
+    xsdk_built_shader_set_literals(&menu_frag);
+    xsdk_gpu_set_vertex_constants(MENU_VERT_PUSH, transform, MENU_VERT_PUSH_REGISTERS);
+    xsdk_gpu_set_blend(&menu.blend);
+    xsdk_gpu_set_depth_stencil(&g_nodepth);
+    xsdk_gpu_set_raster(&g_noraster);
+    /* The packet holds at most 65535 indices. Reuse the same index block. */
+    for (u32 first = 0; first < count; first += MENU_CHUNK) {
+        u32 n = count - first > MENU_CHUNK ? MENU_CHUNK : count - first;
+        xsdk_gpu_set_vertices(0, address + first * 32, n * 32);
+        xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_LIST, menu.address + MENU_BLOCKS * MENU_BYTES, n * 6, false);
+        g_st.draws++;
+    }
+    menu.used[block] = g_serial;
+    menu.current = block;
+    g_p.shaders_set = 0;
+    g_st.menu_batches++;
+    g_st.menu_rects += count;
+}
+
 void w2c_env_SDL_DrawGPUPrimitives(struct w2c_env *e, u32 pass, u32 nv, u32 ni, u32 fv, u32 fi)
 {
     XPipe *p = g_p.pipe;
@@ -2063,7 +2176,9 @@ void w2c_env_SDL_BlitGPUTexture(struct w2c_env *e, u32 cmd, u32 info)
     if (d->swap) {
         /* the frame: into eDRAM, then into the next front buffer */
         uint32_t address;
+        const uint64_t begin = SDL_GetPerformanceCounter();
         NTSTATUS st = xsdk_present_begin(&address, 5000);
+        const uint64_t acquired = SDL_GetPerformanceCounter();
 
         if (!NT_SUCCESS(st)) {
             SAY_ONCE("eidos360: xsdk_present_begin failed: 0x%08X", (unsigned)st);
@@ -2078,10 +2193,21 @@ void w2c_env_SDL_BlitGPUTexture(struct w2c_env *e, u32 cmd, u32 info)
 
             fullscreen_clear(black, 0.f, 0, 0, write, 1);
         }
-        copy_quad(&s->copy[s->cur], smp, uv, dx0, dy0, dx1, dy1, g_frame_w, g_frame_h);
+        /* Resolves preserve tile zero (set_resolve_clears(false, false)).
+         * For a full-size scene already there, present those pixels directly.
+         * Scaled, cropped, tiled or previously replaced images need the blit. */
+        if (g_edram.tex == s && g_edram.copy == s->cur && s->target_format == XSDK_TARGET_8_8_8_8 &&
+            g_edram.w == g_frame_w && g_edram.h == g_frame_h && s->w == g_frame_w && s->h == g_frame_h &&
+            dx0 == 0 && dy0 == 0 && dx1 == g_frame_w && dy1 == g_frame_h &&
+            uv[0] == 0 && uv[1] == 0 && uv[2] == 1 && uv[3] == 1) {
+            g_st.direct++;
+        } else {
+            copy_quad(&s->copy[s->cur], smp, uv, dx0, dy0, dx1, dy1, g_frame_w, g_frame_h);
+        }
         xsdk_gpu_resolve(address, g_frame_w, g_frame_h, 0xFF000000u);
+        const uint64_t resolved = SDL_GetPerformanceCounter();
         xsdk_present_end();
-        host_xsdk_frame_presented();
+        host_xsdk_frame_presented(begin, acquired, resolved);
         g_edram.tex = NULL;
         return;
     }

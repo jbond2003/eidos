@@ -9,7 +9,7 @@ int host_xsdk_video_open(uint32_t *w, uint32_t *h);
 void host_xsdk_video_close(void);
 /* the TV frame's size, 0 when the video isn't open; a frame xsdk_sdlgpu.c presented */
 int host_xsdk_frame_size(uint32_t *w, uint32_t *h);
-void host_xsdk_frame_presented(void);
+void host_xsdk_frame_presented(uint64_t begin, uint64_t acquired, uint64_t resolved);
 /* xsdk_sdlgpu.c: its waits and work over the last `frames` frames, logged, then counted afresh */
 void host_xsdk_gpu_report(unsigned frames);
 /* A CPU fault writes its report to the log and ends the title (xsdk_fault.c). */

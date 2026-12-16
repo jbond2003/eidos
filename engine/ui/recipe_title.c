@@ -32,6 +32,7 @@
 
 #include "ui.h"
 #include "kit.h"
+#include "menu_batch.h"
 #include "ui_lang.h"
 #include "theme.h"
 #include "input.h"
@@ -1007,6 +1008,14 @@ static void backdrop(EidosUiCtx *c, int W, int H, int frame)
     const int ready = floor_ready(W, H, white);
     int x, y;
 
+#ifdef EIDOS_XSDK_UI
+    /* The moving floor has up to one distinct colour per 2x2 cell. Put
+     * those pixels in the base texture, leaving the batch for the controls. */
+    const int floor_base = ready && menu_empty() && c->ox == 0 && c->oy == 0 &&
+        c->clip.x == 0 && c->clip.y == 0 && c->clip.w >= W && c->clip.h >= H &&
+        W == c->canvas->w && H == c->canvas->h && !(W & 1) && !(H & 1);
+    if (floor_base) menu_flush();
+#endif
     for (y = 0; y < H; y += 2) {
         float t = y < hy ? 0.0f : (float)(y - hy + 1) / (float)(H - hy);
         float z = 1.0f / (t + 0.07f);
@@ -1014,6 +1023,19 @@ static void backdrop(EidosUiCtx *c, int W, int H, int frame)
         int from = 0;
         u32 cur = 0;
 
+#ifdef EIDOS_XSDK_UI
+        if (floor_base) {
+            u8 *pixels = c->canvas->rgba + (size_t)y * W * 4;
+            for (x = 0; x < W; x += 2) {
+                size_t k = (size_t)(y / 2) * nx + x / 2;
+                u32 rgb = g_floor.col[k * 2 + (g_floor.odd[k] ^ row)];
+                u8 pair[8] = { rgb >> 16, rgb >> 8, rgb, 255, rgb >> 16, rgb >> 8, rgb, 255 };
+                memcpy(pixels + x * 4, pair, sizeof pair);
+            }
+            memcpy(pixels + W * 4, pixels, (size_t)W * 4);
+            continue;
+        }
+#endif
         for (x = 0; x < W; x += 2) {
             const size_t k = (size_t)(y / 2) * (size_t)nx + (size_t)(x / 2);
             u32 col;
